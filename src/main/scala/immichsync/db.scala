@@ -23,6 +23,8 @@ trait SyncRepository:
   ): Unit
   def recordUploadedAsset(runId: Long, pairId: Long, peerId: Long, assetId: String, checksum: String): Unit
   def uploadedByTool(peerId: Long, assetIds: Seq[String]): Set[String]
+  // All provenance asset ids for a peer, for ownership classification (bulk).
+  def uploadedAssetIdsFor(peerId: Long): Set[String]
   def recordDeletion(
       runId: Long,
       pairId: Long,
@@ -85,6 +87,10 @@ case class DbSyncRepository(db: DbRuntime) extends SyncRepository:
   override def uploadedByTool(peerId: Long, assetIds: Seq[String]): Set[String] =
     connect(db.xa):
       assetIds.filter(uploadedAssetExists(peerId, _)).toSet
+
+  override def uploadedAssetIdsFor(peerId: Long): Set[String] =
+    connect(db.xa):
+      uploadedAssetIds(peerId)
 
   override def recordDeletion(
       runId: Long,
@@ -216,11 +222,11 @@ def previousBaselineRunId(pairId: Long)(using DbCon): Option[Long] =
 
 def loadRunObservations(runId: Long, side: String)(using DbCon): Vector[ObservationRow] =
   sql"""
-      SELECT peer_asset_id, checksum, is_trashed
+      SELECT peer_asset_id, checksum, is_trashed, synced
       FROM asset_observation
       WHERE run_id = $runId
       AND side = $side
-    """.query[(String, String, Boolean)].run().map(ObservationRow.apply.tupled)
+    """.query[(String, String, Boolean, Boolean)].run().map(ObservationRow.apply.tupled)
 
 def selectActiveTombstones(pairId: Long)(using DbCon): Vector[ActiveTombstone] =
   sql"""
@@ -272,9 +278,9 @@ def insertObservation(
 )(using DbTx): Unit =
   sql"""
       INSERT INTO asset_observation(
-        run_id, pair_id, side, album_id, peer_asset_id, checksum, is_trashed, seen_at
+        run_id, pair_id, side, album_id, peer_asset_id, checksum, is_trashed, synced, seen_at
       )
-      VALUES ($runId, $pairId, $side, $albumId, ${observation.assetId}, ${observation.checksum}, ${observation.isTrashed}, now())
+      VALUES ($runId, $pairId, $side, $albumId, ${observation.assetId}, ${observation.checksum}, ${observation.isTrashed}, ${observation.synced}, now())
     """.update.run()
 
 def upsertTombstone(pairId: Long, write: TombstoneWrite, propagateDeletes: Boolean)(using DbTx): Unit =
@@ -331,6 +337,11 @@ def insertUploadedAsset(runId: Long, pairId: Long, peerId: Long, assetId: String
       VALUES ($runId, $pairId, $peerId, $assetId, $checksum, now())
       ON CONFLICT DO NOTHING
     """.update.run()
+
+// Bulk provenance load for ownership classification: one query per peer instead of the
+// per-id EXISTS used by the (small) trash-eligibility checks.
+def uploadedAssetIds(peerId: Long)(using DbCon): Set[String] =
+  sql"SELECT asset_id FROM uploaded_asset WHERE peer_id = $peerId".query[String].run().toSet
 
 def uploadedAssetExists(peerId: Long, assetId: String)(using DbCon): Boolean =
   sql"""
@@ -411,6 +422,28 @@ def rearmByKey(key: String)(using DbTx): Option[String] =
     rearmPairById(pairId)
     name
   }
+
+// Lifts local blocks for one image (all pairs/sides): the next run re-syncs it from an
+// owner. Returns the pair names whose blocks were cleared.
+def unblockChecksum(checksum: String)(using DbTx): Vector[String] =
+  val affected =
+    sql"""
+        SELECT DISTINCT p.name
+        FROM tombstone t
+        JOIN album_pair p ON p.id = t.pair_id
+        WHERE t.checksum = $checksum
+        AND t.resolved_at IS NULL
+      """.query[String].run()
+  if (affected.nonEmpty) {
+    sql"""
+        UPDATE tombstone
+        SET resolution = 'unblocked',
+            resolved_at = now()
+        WHERE checksum = $checksum
+        AND resolved_at IS NULL
+      """.update.run()
+  }
+  affected
 
 // Crash-artifact repair: a previous process that died mid-run leaves status='running'
 // rows behind forever (they are excluded from audit pruning). Not sync state: safe to

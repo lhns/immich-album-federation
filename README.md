@@ -194,19 +194,38 @@ Each linked album pair is reconciled with a **baseline 3-way merge**:
 
 ### What "deletion" means
 
-Removal from the album — never destroying an asset outright. When a removal propagates,
-the photo is removed from the mirrored album on the other side; if the tool itself
-originally uploaded that copy (tracked per peer in `uploaded_asset`, recorded only when
-Immich confirmed a genuinely new upload) and it is not favorited, not archived, and in
-no other album, it is additionally moved to the **trash** (reversible). Every
-destructive action is recorded permanently in `deletion_log`.
+Every image has **owners**: the instances where a real user contributed it. A copy this
+tool synced somewhere is not owned there. The rule is:
 
-**Sync-user fine print**: Immich only lets an album *owner* remove other users' assets.
-The sync user (an editor) can remove the copies it uploaded itself — which is all
-cross-instance mirrored content — but not a photo the local owner natively added to
-their own album. Such removals are skipped with a `removal_skipped` event and a
-warning, and the photo is protected from being copied back to the side that deleted it
-(the tombstone stays active).
+> An image is removed from non-owners only once **every** owner has deleted it.
+
+Concretely, when you delete a photo from a synced album:
+
+| You deleted | What happens |
+|---|---|
+| a photo **you** contributed, and no one else did | it is removed from the other albums too (the synced copies) |
+| a photo **someone else** contributed (you had a synced copy) | only your copy goes; it is **blocked** from syncing back to you, everyone else keeps it |
+| a photo **both** of you contributed | nothing is removed anywhere — you withdrew your copy, and it flows back from the remaining owner. Delete it a second time to block it locally. |
+
+The tool never removes a photo its owner still has, and never deletes native content —
+only the copies it synced. Removal from an album is also not destruction: if the copy
+was created by this tool (tracked per peer in `uploaded_asset`), is not favorited, not
+archived, and is in no other album, it is additionally moved to the **trash**
+(reversible). Every destructive action is recorded permanently in `deletion_log`.
+
+**Unblocking.** A blocked image stays out until you say otherwise. Open the photo on an
+instance that still has it, copy the asset id from the URL bar, and run
+`--unblock=<assetId>` (or set `IMMICH_SYNC_UNBLOCK=<assetId>`, comma-separated for
+several). It syncs back on the next cycle.
+
+**Leaving a group never deletes anything.** If an album drops out (its annotation is
+removed, its peer is paused or unreachable), the images it owned are *not* treated as
+deleted: existing copies stay where they are, they simply stop spreading to new members.
+Ownership is judged across the whole group, so a co-owned photo deleted by one owner also
+never flickers in and out on the other members.
+
+Deletion semantics are documented in more depth in
+[ADR 0007](doc/adr/0007-ownership-aware-deletion.md).
 
 ### Cleaning up the sync user's library
 
@@ -266,6 +285,7 @@ sbt "run --config=./sync.yaml"                  # one full reconciliation
 sbt "run --config=./sync.yaml --dry-run"        # preview only, writes nothing
 sbt "run --discover"                            # annotation discovery only
 sbt "run --rearm=<pair-name>"                   # clear quarantine, re-baseline additively
+sbt "run --unblock=<asset-id>"                  # let a blocked image sync again
 sbt "run --pair=<pair-name>"                    # sync a single pair
 sbt assembly                                    # build a runnable fat jar
 ```
@@ -288,5 +308,7 @@ effect on the next restart. Environment variables are documented in
 | `sync_run` / `sync_event` | one row per reconciliation + event ledger | pruned after `IMMICH_SYNC_AUDIT_RETENTION_DAYS` (default 90, `0`=keep) |
 | `asset_observation` | per-run album snapshots (the baseline) | newest `IMMICH_SYNC_OBSERVATION_KEEP_RUNS` runs (default 5); the baseline run is never pruned |
 | `tombstone` | removal lifecycle (active = suppressing; resolved = audit) | active rows never deleted; resolved rows pruned with audit retention |
-| `uploaded_asset` | provenance of every asset the tool created | **never deleted** (drives trash-eligibility) |
+| `uploaded_asset` | provenance of every asset the tool created | **never deleted** (drives ownership and trash-eligibility) |
 | `deletion_log` | permanent record of every album removal / trash the tool performed | **never deleted** |
+
+Design decisions and their rationale live in [`doc/adr/`](doc/adr/).

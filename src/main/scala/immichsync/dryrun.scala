@@ -12,6 +12,7 @@ class DryRunImmichApi(underlying: ImmichApi) extends ImmichApi:
   private def would(action: String): Unit = println(s"[dry-run] would $action")
 
   override def serverVersion(server: ImmichServer): String = underlying.serverVersion(server)
+  override def currentUserId(server: ImmichServer): Option[String] = underlying.currentUserId(server)
   override def listAlbums(server: ImmichServer): Seq[AlbumSummary] = underlying.listAlbums(server)
   override def albumGetAssets(album: Album): Seq[AssetResponseDto] = underlying.albumGetAssets(album)
   override def assetInfo(server: ImmichServer, assetId: String): AssetResponseDto = underlying.assetInfo(server, assetId)
@@ -60,6 +61,7 @@ class DryRunSyncRepository(underlying: SyncRepository) extends SyncRepository:
     underlying.recordSyncEvent(runId, pairId, eventType, direction, assetCount, payloadText)
   override def uploadedByTool(peerId: Long, assetIds: Seq[String]): Set[String] =
     underlying.uploadedByTool(peerId, assetIds)
+  override def uploadedAssetIdsFor(peerId: Long): Set[String] = underlying.uploadedAssetIdsFor(peerId)
 
   override def recordUploadedAsset(runId: Long, pairId: Long, peerId: Long, assetId: String, checksum: String): Unit = ()
   override def recordDeletion(runId: Long, pairId: Long, peerId: Long, albumId: String, assetId: String, checksum: String, action: String): Unit = ()

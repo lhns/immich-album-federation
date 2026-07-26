@@ -7,9 +7,12 @@ import sttp.client4.*
 import sttp.model.Uri
 
 import scala.concurrent.duration.*
+import scala.util.control.NonFatal
 
 trait ImmichApi:
   def serverVersion(server: ImmichServer): String
+  // The user the API key belongs to (the sync user); its id identifies synced copies.
+  def currentUserId(server: ImmichServer): Option[String]
   def listAlbums(server: ImmichServer): Seq[AlbumSummary]
   def updateAlbumDescription(album: Album, description: String): Unit
   def albumGetAssets(album: Album): Seq[AssetResponseDto]
@@ -43,6 +46,12 @@ class LiveImmichApi(backend: SyncBackend) extends ImmichApi:
     withRetry() {
       sendJson(base(server).get(uri"${server.apiBaseUrl}/server/about"), "server about")("version").str
     }
+
+  // Optional: a key without the users permission simply falls back to provenance-only
+  // ownership classification, so a failure here is not fatal.
+  override def currentUserId(server: ImmichServer): Option[String] =
+    try Some(sendJson(base(server).get(uri"${server.apiBaseUrl}/users/me"), "current user")("id").str)
+    catch { case NonFatal(_) => None }
 
   override def listAlbums(server: ImmichServer): Seq[AlbumSummary] =
     withRetry() {

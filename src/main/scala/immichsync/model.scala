@@ -50,6 +50,7 @@ case class CliConfig(
   dryRun: Boolean,
   pairFilter: Option[String],
   rearmPairs: List[String],
+  unblockAssetIds: List[String],
   discoverOnly: Boolean,
   configFile: Option[String],
 )
@@ -97,7 +98,16 @@ case class AlbumRemoveResult(
   skipped: Seq[(String, String)] = Seq.empty,
 )
 
-case class ObservationRow(assetId: String, checksum: String, isTrashed: Boolean)
+// synced = this tool put the asset there (a copy), as opposed to native content a real
+// user contributed on that instance. Captured at observation time because a removed
+// asset can no longer be classified.
+case class ObservationRow(assetId: String, checksum: String, isTrashed: Boolean, synced: Boolean = false)
+
+// Per-peer asset classification for one side of a pair.
+case class OwnershipView(syncedAssetIds: Set[String]) {
+  def isSynced(assetId: String): Boolean = syncedAssetIds.contains(assetId)
+  def isNative(assetId: String): Boolean = !syncedAssetIds.contains(assetId)
+}
 
 case class ActiveTombstone(originSide: String, assetId: String, checksum: String)
 
@@ -121,6 +131,12 @@ case class MergeInput(
   thresholdsLeft: Thresholds,
   thresholdsRight: Thresholds,
   forceAdditive: Boolean,
+  ownershipLeft: OwnershipView = OwnershipView(Set.empty),
+  ownershipRight: OwnershipView = OwnershipView(Set.empty),
+  // Checksums natively owned by ANY member of the ownership group (this pair's two
+  // sides plus every other album transitively linked to them). Empty for a checksum
+  // means every owner has deleted it.
+  groupOwned: Set[String] = Set.empty,
 )
 
 case class MergePlan(

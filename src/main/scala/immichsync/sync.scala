@@ -1,12 +1,20 @@
 package immichsync
 
-// Sync executor: fetch both sides, plan (pure merge), apply, finalize.
+// Sync executor: plan (pure merge) from a snapshot, apply, finalize.
 //
 // Dry-run safety is structural: when applyWrites is false the api and repository are
 // wrapped in read-only facades (dryrun.scala) before any work starts, so every code
 // path below can run unconditionally and still cannot mutate anything in a preview.
 
 import scala.util.control.NonFatal
+
+/** Assets actually added to the target album: (assetId, checksum). */
+type AddedAssets = Seq[(String, String)]
+
+case class RemovalOutcome(
+  removedIds: Set[String],       // gone from the target album (removed or already absent)
+  skippedChecksums: Set[String], // could not be removed (no permission)
+)
 
 def applyAdds(
     repo: SyncRepository,
@@ -21,8 +29,9 @@ def applyAdds(
     candidates: Seq[AssetResponseDto],
     applyWrites: Boolean, // reporting only: writes are structurally gated by the facades
     transferConcurrency: Int,
-): Unit =
-  if (candidates.nonEmpty) {
+): AddedAssets =
+  if (candidates.isEmpty) Seq.empty
+  else {
     val bulkCheckResults = api.assetBulkCheck(targetServer, candidates)
     val (existingResults, nonExistingResults) = bulkCheckResults.partition(_.assetId.isDefined)
     val toUntrash = existingResults.filter(_.isTrashed).flatMap(_.assetId)
@@ -38,9 +47,9 @@ def applyAdds(
 
     // Assets that already exist on the target become visible in the album right away;
     // uploads are added one by one as they complete (see below).
-    val existingIds = existingResults.flatMap(_.assetId)
-    if (existingIds.nonEmpty) {
-      api.albumAddAssets(targetAlbum, existingIds)
+    val existing = existingResults.flatMap(r => r.assetId.map(id => id -> r.asset.checksum))
+    if (existing.nonEmpty) {
+      api.albumAddAssets(targetAlbum, existing.map(_._1))
     }
 
     def uploadOne(dto: AssetResponseDto, livePhotoVideoId: Option[String]): (UploadResult, Long) =
@@ -57,7 +66,7 @@ def applyAdds(
       (result, bytes.length.toLong)
 
     val progress = new TransferProgress(s"[pair=${pair.name}] $direction:", nonExistingResults.size)
-    val uploadedIds =
+    val uploaded =
       parMap(nonExistingResults, transferConcurrency) { dto =>
         // Live photos: transfer the motion video first, then link the still to it.
         val (videoId, videoBytes) = dto.asset.livePhotoVideoId.map { sourceVideoId =>
@@ -70,18 +79,18 @@ def applyAdds(
         // fully-synced prefix and continues via checksum dedup next cycle.
         api.albumAddAssets(targetAlbum, Seq(result.id))
         progress.tick(videoBytes + stillBytes)
-        result.id
+        result.id -> dto.asset.checksum
       }
 
-    val addToAlbumIds = uploadedIds ++ existingIds
+    val addToAlbum = uploaded ++ existing
 
     val payload = ujson.Obj(
       "candidates" -> candidates.size,
       "existing" -> existingResults.size,
       "to_untrash" -> toUntrash.size,
       "to_upload" -> nonExistingResults.size,
-      "uploaded" -> uploadedIds.size,
-      "added_to_album" -> addToAlbumIds.size,
+      "uploaded" -> uploaded.size,
+      "added_to_album" -> addToAlbum.size,
       "apply_writes" -> applyWrites,
     ).render()
     repo.recordSyncEvent(
@@ -92,11 +101,14 @@ def applyAdds(
       assetCount = candidates.size,
       payloadText = payload,
     )
+
+    addToAlbum
   }
 
-// Applies membership removals best-effort and returns the checksums that could NOT be
-// fully removed (the sync user may only remove assets it owns; owner-native assets on
-// the target are skipped with a warning).
+/** Applies membership removals best-effort. The sync user may only remove assets it owns,
+  * so removals of owner-native assets are skipped with a warning (and their tombstones
+  * stay active, see the caller).
+  */
 def applyRemovals(
     repo: SyncRepository,
     api: ImmichApi,
@@ -108,8 +120,8 @@ def applyRemovals(
     targetPeerId: Long,
     removals: Seq[AssetResponseDto],
     applyWrites: Boolean, // reporting only: writes are structurally gated by the facades
-): Set[String] =
-  if (removals.isEmpty) Set.empty
+): RemovalOutcome =
+  if (removals.isEmpty) RemovalOutcome(Set.empty, Set.empty)
   else {
     println(s"[pair=${pair.name}] $direction: ${removals.size} removal(s) to apply")
     val byId = removals.map(a => a.id -> a).toMap
@@ -187,38 +199,19 @@ def applyRemovals(
       payloadText = payload,
     )
 
-    skippedChecksums
+    RemovalOutcome(removedIds = (result.removed ++ result.missing).toSet, skippedChecksums = skippedChecksums)
   }
 
-def executePairSync(
-    db: DbRuntime,
-    api: ImmichApi,
+/** Entry point for a pair whose album snapshots were already fetched by the group
+  * pre-pass (which also supplies group-wide ownership).
+  */
+def executePairSyncWithSnapshot(
     pair: AlbumPair,
     leftPeer: SyncPeer,
     rightPeer: SyncPeer,
-    resolveApiKey: SyncPeer => String,
-    applyWrites: Boolean,
-    thresholds: Thresholds,
-    transferConcurrency: Int,
-    retention: RetentionConfig,
-): Unit =
-  executePairSyncWith(
-    pair = pair,
-    leftPeer = leftPeer,
-    rightPeer = rightPeer,
-    applyWrites = applyWrites,
-    repo = DbSyncRepository(db),
-    api = api,
-    resolveApiKey = resolveApiKey,
-    thresholds = thresholds,
-    transferConcurrency = transferConcurrency,
-    retention = retention,
-  )
-
-def executePairSyncWith(
-    pair: AlbumPair,
-    leftPeer: SyncPeer,
-    rightPeer: SyncPeer,
+    leftSnapshot: EndpointSnapshot,
+    rightSnapshot: EndpointSnapshot,
+    groupOwned: Set[String],
     applyWrites: Boolean,
     repo: SyncRepository,
     api: ImmichApi,
@@ -233,15 +226,55 @@ def executePairSyncWith(
     if (applyWrites) (api, repo)
     else (DryRunImmichApi(api), DryRunSyncRepository(repo))
 
-  executePairSyncGuarded(
-    pair, leftPeer, rightPeer, applyWrites,
+  syncPairGuarded(
+    pair, leftPeer, rightPeer, leftSnapshot, rightSnapshot, groupOwned, applyWrites,
     effectiveRepo, effectiveApi, resolveApiKey, thresholds, transferConcurrency, retention,
   )
 
-private def executePairSyncGuarded(
+/** Convenience entry for a standalone pair: fetches and classifies both sides itself,
+  * treating the pair as its own two-member ownership group.
+  */
+def executePairSyncWith(
     pair: AlbumPair,
     leftPeer: SyncPeer,
     rightPeer: SyncPeer,
+    applyWrites: Boolean,
+    repo: SyncRepository,
+    api: ImmichApi,
+    resolveApiKey: SyncPeer => String,
+    thresholds: Thresholds = Thresholds.Default,
+    transferConcurrency: Int = 3,
+    retention: RetentionConfig = RetentionConfig.Default,
+): Unit =
+  val leftServer = ImmichServer(leftPeer.baseUrl, resolveApiKey(leftPeer))
+  val rightServer = ImmichServer(rightPeer.baseUrl, resolveApiKey(rightPeer))
+  // Any fetch failure throws before a run is even started, so an HTTP error can never
+  // masquerade as an empty album.
+  val (leftAssets, rightAssets) =
+    par2(api.albumGetAssets(Album(leftServer, pair.leftAlbumId)), api.albumGetAssets(Album(rightServer, pair.rightAlbumId)))
+  val leftSnapshot = EndpointSnapshot(
+    leftAssets,
+    classifyOwnership(leftAssets, repo.uploadedAssetIdsFor(leftPeer.id), api.currentUserId(leftServer)),
+  )
+  val rightSnapshot = EndpointSnapshot(
+    rightAssets,
+    classifyOwnership(rightAssets, repo.uploadedAssetIdsFor(rightPeer.id), api.currentUserId(rightServer)),
+  )
+
+  executePairSyncWithSnapshot(
+    pair, leftPeer, rightPeer, leftSnapshot, rightSnapshot,
+    groupOwned = leftSnapshot.nativeChecksums ++ rightSnapshot.nativeChecksums,
+    applyWrites = applyWrites, repo = repo, api = api, resolveApiKey = resolveApiKey,
+    thresholds = thresholds, transferConcurrency = transferConcurrency, retention = retention,
+  )
+
+private def syncPairGuarded(
+    pair: AlbumPair,
+    leftPeer: SyncPeer,
+    rightPeer: SyncPeer,
+    leftSnapshot: EndpointSnapshot,
+    rightSnapshot: EndpointSnapshot,
+    groupOwned: Set[String],
     applyWrites: Boolean,
     repo: SyncRepository,
     api: ImmichApi,
@@ -254,14 +287,12 @@ private def executePairSyncGuarded(
   val rightServer = ImmichServer(rightPeer.baseUrl, resolveApiKey(rightPeer))
   val leftAlbum = Album(leftServer, pair.leftAlbumId)
   val rightAlbum = Album(rightServer, pair.rightAlbumId)
+  val leftAssets = leftSnapshot.assets
+  val rightAssets = rightSnapshot.assets
 
   val runId = repo.startRun(pair.id, dryRun = !applyWrites)
 
   try {
-    // Any fetch failure throws here: a failed run records no observations, so an HTTP
-    // error can never masquerade as an empty album and poison the baseline.
-    val (leftAssets, rightAssets) = par2(api.albumGetAssets(leftAlbum), api.albumGetAssets(rightAlbum))
-
     val baselineRunId = repo.findPreviousBaselineRunId(pair.id)
     val forceAdditive = pair.forceAdditive || baselineRunId.isEmpty
     val baselineLeft = baselineRunId.map(repo.getRunObservations(_, "left")).getOrElse(Vector.empty)
@@ -285,6 +316,9 @@ private def executePairSyncGuarded(
       thresholdsLeft = sideThresholds(leftPeer),
       thresholdsRight = sideThresholds(rightPeer),
       forceAdditive = forceAdditive,
+      ownershipLeft = leftSnapshot.ownership,
+      ownershipRight = rightSnapshot.ownership,
+      groupOwned = groupOwned,
     ))
 
     plan.quarantineReason match {
@@ -308,8 +342,7 @@ private def executePairSyncGuarded(
         repo.completeRun(runId, status = "quarantined", message = Some(reason))
 
       case None =>
-        val freshRemovalSides = plan.tombstoneWrites.groupBy(_.originSide)
-        freshRemovalSides.toSeq.sortBy(_._1).foreach { (side, writes) =>
+        plan.tombstoneWrites.groupBy(_.originSide).toSeq.sortBy(_._1).foreach { (side, writes) =>
           repo.recordSyncEvent(
             runId = runId,
             pairId = pair.id,
@@ -317,6 +350,10 @@ private def executePairSyncGuarded(
             direction = side,
             assetCount = writes.map(_.checksum).distinct.size,
             payloadText = ujson.Obj(
+              "blocked" -> writes.count(_.resolution.isEmpty),
+              "reverted" -> writes.count(_.resolution.contains("reverted")),
+              "propagated" -> writes.count(_.resolution.contains("propagated")),
+              "converged" -> writes.count(_.resolution.contains("converged")),
               "via_trash" -> writes.count(_.viaTrash),
               "propagate_deletes" -> pair.propagateDeletes,
               "force_additive" -> forceAdditive,
@@ -324,7 +361,7 @@ private def executePairSyncGuarded(
           )
         }
 
-        applyAdds(
+        val addedToRight = applyAdds(
           repo, api, runId, pair,
           direction = "left_to_right",
           sourceServer = leftServer, targetServer = rightServer,
@@ -333,7 +370,7 @@ private def executePairSyncGuarded(
           applyWrites = applyWrites,
           transferConcurrency = transferConcurrency,
         )
-        applyAdds(
+        val addedToLeft = applyAdds(
           repo, api, runId, pair,
           direction = "right_to_left",
           sourceServer = rightServer, targetServer = leftServer,
@@ -343,14 +380,14 @@ private def executePairSyncGuarded(
           transferConcurrency = transferConcurrency,
         )
 
-        val skippedOnRight = applyRemovals(
+        val removedOnRight = applyRemovals(
           repo, api, runId, pair,
           direction = "left_to_right",
           targetServer = rightServer, targetAlbum = rightAlbum, targetPeerId = rightPeer.id,
           removals = plan.removeFromRight,
           applyWrites = applyWrites,
         )
-        val skippedOnLeft = applyRemovals(
+        val removedOnLeft = applyRemovals(
           repo, api, runId, pair,
           direction = "right_to_left",
           targetServer = leftServer, targetAlbum = leftAlbum, targetPeerId = leftPeer.id,
@@ -363,19 +400,37 @@ private def executePairSyncGuarded(
         // side that deleted it. (Left-origin removals apply on the right and vice versa.)
         val tombstoneWrites = plan.tombstoneWrites.map { write =>
           val skipped =
-            (write.originSide == "left" && skippedOnRight.contains(write.checksum)) ||
-              (write.originSide == "right" && skippedOnLeft.contains(write.checksum))
+            (write.originSide == "left" && removedOnRight.skippedChecksums.contains(write.checksum)) ||
+              (write.originSide == "right" && removedOnLeft.skippedChecksums.contains(write.checksum))
           if (skipped && write.resolution.contains("propagated")) write.copy(resolution = None)
           else write
         }
+
+        // Observations must describe the state we LEAVE BEHIND, not the snapshot we
+        // started from: otherwise this run's own adds and removals reappear next run as
+        // phantom user actions (and a large propagated removal would false-quarantine).
+        def observationsFor(
+            snapshot: EndpointSnapshot,
+            removal: RemovalOutcome,
+            added: AddedAssets,
+        ): Seq[ObservationRow] =
+          val fromSnapshot = snapshot.assets
+            .filterNot(a => applyWrites && removal.removedIds.contains(a.id))
+            .map(a => ObservationRow(a.id, a.checksum, a.isTrashed, snapshot.ownership.isSynced(a.id)))
+          val addedRows =
+            if (!applyWrites) Seq.empty
+            else added.map((id, checksum) => ObservationRow(id, checksum, isTrashed = false, synced = true))
+          // Added rows win over snapshot rows for the same asset (an untrashed asset is
+          // in both), keeping asset ids unique per run and side.
+          (fromSnapshot.map(row => row.assetId -> row).toMap ++ addedRows.map(row => row.assetId -> row).toMap).values.toSeq
 
         repo.finalizeRun(
           runId = runId,
           pair = pair,
           tombstoneWrites = tombstoneWrites,
           resolutions = plan.resolutions,
-          observationsLeft = leftAssets.map(a => ObservationRow(a.id, a.checksum, a.isTrashed)),
-          observationsRight = rightAssets.map(a => ObservationRow(a.id, a.checksum, a.isTrashed)),
+          observationsLeft = observationsFor(leftSnapshot, removedOnLeft, addedToLeft),
+          observationsRight = observationsFor(rightSnapshot, removedOnRight, addedToRight),
           applyRun = applyWrites,
           observationKeepRuns = retention.observationKeepRuns,
         )

@@ -28,6 +28,7 @@ final case class ObservationRecord(
     peerAssetId: String,
     checksum: String,
     isTrashed: Boolean,
+    synced: Boolean,
 )
 
 final case class TombstoneRecord(
@@ -113,7 +114,7 @@ class InMemorySyncRepository extends SyncRepository:
   override def getRunObservations(runId: Long, side: String): Vector[ObservationRow] = synchronized {
     observations
       .filter(observation => observation.runId == runId && observation.side == side)
-      .map(observation => ObservationRow(observation.peerAssetId, observation.checksum, observation.isTrashed))
+      .map(observation => ObservationRow(observation.peerAssetId, observation.checksum, observation.isTrashed, observation.synced))
       .toVector
   }
 
@@ -144,6 +145,10 @@ class InMemorySyncRepository extends SyncRepository:
   override def uploadedByTool(peerId: Long, assetIds: Seq[String]): Set[String] = synchronized {
     val ids = assetIds.toSet
     uploadedAssets.collect { case (p, assetId, _) if p == peerId && ids.contains(assetId) => assetId }.toSet
+  }
+
+  override def uploadedAssetIdsFor(peerId: Long): Set[String] = synchronized {
+    uploadedAssets.collect { case (p, assetId, _) if p == peerId => assetId }.toSet
   }
 
   override def recordDeletion(
@@ -196,10 +201,10 @@ class InMemorySyncRepository extends SyncRepository:
         }
     }
     observationsLeft.foreach { row =>
-      observations += ObservationRecord(runId, pair.id, "left", pair.leftAlbumId, row.assetId, row.checksum, row.isTrashed)
+      observations += ObservationRecord(runId, pair.id, "left", pair.leftAlbumId, row.assetId, row.checksum, row.isTrashed, row.synced)
     }
     observationsRight.foreach { row =>
-      observations += ObservationRecord(runId, pair.id, "right", pair.rightAlbumId, row.assetId, row.checksum, row.isTrashed)
+      observations += ObservationRecord(runId, pair.id, "right", pair.rightAlbumId, row.assetId, row.checksum, row.isTrashed, row.synced)
     }
     if (applyRun && pair.forceAdditive) forceAdditiveCleared += pair.id
     // Same retention rule as the DB repository: only apply runs prune, keeping the
@@ -268,7 +273,14 @@ final class FakeImmichApi extends ImmichApi:
     albumFailures.put((baseUrl, albumId), error)
   }
 
+  private var uploadFailure: Option[Throwable] = None
+  def failUpload(error: Throwable): Unit = synchronized { uploadFailure = Some(error) }
+
   override def serverVersion(server: ImmichServer): String = "v3.0.0-test"
+
+  private var syncUserId: Option[String] = None
+  def setSyncUserId(id: String): Unit = synchronized { syncUserId = Some(id) }
+  override def currentUserId(server: ImmichServer): Option[String] = synchronized(syncUserId)
 
   override def listAlbums(server: ImmichServer): Seq[AlbumSummary] = synchronized {
     albumLists.getOrElse(server.baseUrl, mutable.ArrayBuffer.empty).toSeq
@@ -323,6 +335,7 @@ final class FakeImmichApi extends ImmichApi:
   }
 
   override def assetUpload(server: ImmichServer, uploadRequest: AssetUploadRequest): UploadResult = synchronized {
+    uploadFailure.foreach(throw _)
     uploadCalls += ((server.baseUrl, uploadRequest))
     if (uploadResults.nonEmpty) uploadResults.dequeue()
     else UploadResult(s"uploaded-${uploadCalls.size}", "created")
@@ -363,8 +376,12 @@ class SyncSuite extends munit.FunSuite:
       isArchived = isArchived,
     )
 
-  private def obs(assetId: String, checksum: String, isTrashed: Boolean = false): ObservationRow =
-    ObservationRow(assetId, checksum, isTrashed)
+  private def obs(assetId: String, checksum: String, isTrashed: Boolean = false, synced: Boolean = false): ObservationRow =
+    ObservationRow(assetId, checksum, isTrashed, synced)
+
+  /** A baseline row for a copy this tool synced there (as opposed to native content). */
+  private def syncedObs(assetId: String, checksum: String, isTrashed: Boolean = false): ObservationRow =
+    ObservationRow(assetId, checksum, isTrashed, synced = true)
 
   private def mkInput(
       pair: AlbumPair = basePair,
@@ -376,8 +393,18 @@ class SyncSuite extends munit.FunSuite:
       thresholdsLeft: Thresholds = Thresholds.Default,
       thresholdsRight: Thresholds = Thresholds.Default,
       forceAdditive: Boolean = false,
+      syncedLeft: Set[String] = Set.empty,
+      syncedRight: Set[String] = Set.empty,
+      groupOwned: Set[String] = Set.empty,
   ): MergeInput =
-    MergeInput(pair, baselineLeft, baselineRight, leftAssets, rightAssets, activeTombstones, thresholdsLeft, thresholdsRight, forceAdditive)
+    MergeInput(
+      pair, baselineLeft, baselineRight, leftAssets, rightAssets, activeTombstones,
+      thresholdsLeft, thresholdsRight, forceAdditive,
+      OwnershipView(syncedLeft), OwnershipView(syncedRight), groupOwned,
+    )
+
+  private def dispositions(plan: MergePlan): Seq[(String, String, Option[String])] =
+    plan.tombstoneWrites.map(w => (w.originSide, w.checksum, w.resolution))
 
   // -------------------------------------------------------------------------
   // computeMergePlan
@@ -415,42 +442,60 @@ class SyncSuite extends munit.FunSuite:
     assertEquals(plan.copyRightToLeft.map(_.checksum), Seq("cX"))
   }
 
-  test("planner: removal propagates when deletes enabled") {
+  // Ownership-aware deletion matrix. "native" = a real user contributed the asset on
+  // that instance (its owner); "synced" = this tool copied it there.
+
+  test("D1 planner: the last owner deleting propagates removal of the synced copy") {
     val rightX = mkAsset("rX", "cX")
     val plan = computeMergePlan(mkInput(
       pair = basePair.copy(propagateDeletes = true),
       baselineLeft = Vector(obs("l1", "c1"), obs("lX", "cX")),
-      baselineRight = Vector(obs("r1", "c1"), obs("rX", "cX")),
+      baselineRight = Vector(obs("r1", "c1"), syncedObs("rX", "cX")),
       leftAssets = Seq(mkAsset("l1", "c1")),
       rightAssets = Seq(mkAsset("r1", "c1"), rightX),
+      syncedRight = Set("rX"),
     ))
 
     assertEquals(plan.removeFromRight, Seq(rightX))
     assert(plan.removeFromLeft.isEmpty)
     assert(plan.copyRightToLeft.isEmpty)
-    val writes = plan.tombstoneWrites
-    assertEquals(writes.map(w => (w.originSide, w.checksum, w.resolution)), Seq(("left", "cX", Some("propagated"))))
+    assertEquals(dispositions(plan), Seq(("left", "cX", Some("propagated"))))
   }
 
-  test("planner: removal is suppressed, not propagated, when deletes disabled") {
+  test("D2 planner: a co-owner deleting withdraws only, and the image flows back") {
+    val rightX = mkAsset("rX", "cX") // native on the right too: both peers own it
     val plan = computeMergePlan(mkInput(
-      pair = basePair.copy(propagateDeletes = false),
+      pair = basePair.copy(propagateDeletes = true),
       baselineLeft = Vector(obs("lX", "cX")),
+      baselineRight = Vector(obs("rX", "cX")),
+      leftAssets = Seq.empty,
+      rightAssets = Seq(rightX),
+    ))
+
+    assert(plan.removeFromRight.isEmpty)
+    assertEquals(dispositions(plan), Seq(("left", "cX", Some("reverted"))))
+    assertEquals(plan.copyRightToLeft, Seq(rightX))
+  }
+
+  test("D3 planner: deleting a synced copy blocks it locally and propagates nothing") {
+    val plan = computeMergePlan(mkInput(
+      pair = basePair.copy(propagateDeletes = true),
+      baselineLeft = Vector(syncedObs("lX", "cX")),
       baselineRight = Vector(obs("rX", "cX")),
       leftAssets = Seq.empty,
       rightAssets = Seq(mkAsset("rX", "cX")),
     ))
 
     assert(plan.removeFromRight.isEmpty)
-    // Not copied back either: the removal is respected on the side that made it.
-    assert(plan.copyRightToLeft.isEmpty)
-    assertEquals(plan.tombstoneWrites.map(w => (w.originSide, w.checksum, w.resolution)), Seq(("left", "cX", None)))
+    assert(plan.copyRightToLeft.isEmpty) // blocked, not resurrected
+    assertEquals(dispositions(plan), Seq(("left", "cX", None)))
   }
 
-  test("planner: persisted suppression keeps blocking copy-back") {
+  test("D4 planner: a persisted block keeps the image out, even when the owner re-adds it") {
     val plan = computeMergePlan(mkInput(
+      pair = basePair.copy(propagateDeletes = true),
       baselineLeft = Vector.empty,
-      baselineRight = Vector(obs("rX", "cX")),
+      baselineRight = Vector.empty, // the owner added it back this run
       leftAssets = Seq.empty,
       rightAssets = Seq(mkAsset("rX", "cX")),
       activeTombstones = Vector(ActiveTombstone("left", "lX", "cX")),
@@ -461,33 +506,156 @@ class SyncSuite extends munit.FunSuite:
     assert(plan.tombstoneWrites.isEmpty)
   }
 
-  test("planner: fresh add on the other side wins over fresh removal") {
+  test("D5 planner: once unblocked, the image is synced from the owner again") {
+    val rightX = mkAsset("rX", "cX")
+    val plan = computeMergePlan(mkInput(
+      baselineLeft = Vector.empty,
+      baselineRight = Vector(obs("rX", "cX")),
+      leftAssets = Seq.empty,
+      rightAssets = Seq(rightX),
+      activeTombstones = Vector.empty, // the block was resolved by --unblock
+    ))
+
+    assertEquals(plan.copyRightToLeft, Seq(rightX))
+  }
+
+  test("D6 planner: owner and non-owner deleting in the same run converges") {
+    val plan = computeMergePlan(mkInput(
+      pair = basePair.copy(propagateDeletes = true),
+      baselineLeft = Vector(obs("lX", "cX")),
+      baselineRight = Vector(syncedObs("rX", "cX")),
+      leftAssets = Seq.empty,
+      rightAssets = Seq.empty,
+    ))
+
+    assert(plan.removeFromLeft.isEmpty && plan.removeFromRight.isEmpty)
+    assertEquals(
+      dispositions(plan).toSet,
+      Set[(String, String, Option[String])](("left", "cX", Some("converged")), ("right", "cX", Some("converged"))),
+    )
+  }
+
+  test("D7 planner: both owners deleting in the same run converges") {
+    val plan = computeMergePlan(mkInput(
+      pair = basePair.copy(propagateDeletes = true),
+      baselineLeft = Vector(obs("lX", "cX")),
+      baselineRight = Vector(obs("rX", "cX")),
+      leftAssets = Seq.empty,
+      rightAssets = Seq.empty,
+    ))
+
+    assert(plan.removeFromLeft.isEmpty && plan.removeFromRight.isEmpty)
+    assertEquals(
+      dispositions(plan).toSet,
+      Set[(String, String, Option[String])](("left", "cX", Some("converged")), ("right", "cX", Some("converged"))),
+    )
+  }
+
+  test("D8 planner: deletes=off blocks locally and never propagates") {
+    val plan = computeMergePlan(mkInput(
+      pair = basePair.copy(propagateDeletes = false),
+      baselineLeft = Vector(obs("lX", "cX")),
+      baselineRight = Vector(syncedObs("rX", "cX")),
+      leftAssets = Seq.empty,
+      rightAssets = Seq(mkAsset("rX", "cX")),
+      syncedRight = Set("rX"),
+    ))
+
+    assert(plan.removeFromRight.isEmpty)
+    assert(plan.copyRightToLeft.isEmpty)
+    assertEquals(dispositions(plan), Seq(("left", "cX", None)))
+  }
+
+  test("D9 planner: an owner deleting while the other side natively adds it withdraws") {
     val rightX = mkAsset("rX", "cX")
     val plan = computeMergePlan(mkInput(
       pair = basePair.copy(propagateDeletes = true),
       baselineLeft = Vector(obs("lX", "cX")),
-      baselineRight = Vector.empty,
+      baselineRight = Vector.empty, // freshly added natively on the right
       leftAssets = Seq.empty,
       rightAssets = Seq(rightX),
     ))
 
     assert(plan.removeFromRight.isEmpty)
+    assertEquals(dispositions(plan), Seq(("left", "cX", Some("reverted"))))
     assertEquals(plan.copyRightToLeft, Seq(rightX))
-    assertEquals(plan.tombstoneWrites.map(w => (w.originSide, w.checksum, w.resolution)), Seq(("left", "cX", Some("add_wins"))))
   }
 
-  test("planner: fresh add on the other side wins over persisted suppression") {
+  test("D10 planner: a trashed native asset is a removal, flagged via_trash") {
     val rightX = mkAsset("rX", "cX")
     val plan = computeMergePlan(mkInput(
-      baselineLeft = Vector.empty,
-      baselineRight = Vector.empty,
-      leftAssets = Seq.empty,
+      pair = basePair.copy(propagateDeletes = true),
+      baselineLeft = Vector(obs("lX", "cX")),
+      baselineRight = Vector(syncedObs("rX", "cX")),
+      leftAssets = Seq(mkAsset("lX", "cX", isTrashed = true)),
       rightAssets = Seq(rightX),
-      activeTombstones = Vector(ActiveTombstone("left", "lX", "cX")),
+      syncedRight = Set("rX"),
     ))
 
-    assertEquals(plan.copyRightToLeft, Seq(rightX))
-    assertEquals(plan.resolutions, Seq(TombstoneResolutionPlan("left", "cX", "add_wins")))
+    assertEquals(plan.tombstoneWrites.map(w => (w.checksum, w.viaTrash, w.resolution)), Seq(("cX", true, Some("propagated"))))
+    assertEquals(plan.removeFromRight, Seq(rightX))
+  }
+
+  test("D11 planner: deleting one of two copies is no removal while the image remains") {
+    // The left holds the image twice: its own native copy and a synced one. Deleting the
+    // synced copy leaves the checksum present, so nothing is detected or propagated.
+    val plan = computeMergePlan(mkInput(
+      pair = basePair.copy(propagateDeletes = true),
+      baselineLeft = Vector(obs("l-native", "cX"), syncedObs("l-synced", "cX")),
+      baselineRight = Vector(syncedObs("rX", "cX")),
+      leftAssets = Seq(mkAsset("l-native", "cX")),
+      rightAssets = Seq(mkAsset("rX", "cX")),
+      syncedRight = Set("rX"),
+    ))
+
+    assert(plan.tombstoneWrites.isEmpty)
+    assert(plan.removeFromLeft.isEmpty && plan.removeFromRight.isEmpty)
+  }
+
+  test("D12 planner: an image nobody owns any more is not copied around") {
+    val plan = computeMergePlan(mkInput(
+      baselineLeft = Vector.empty,
+      baselineRight = Vector(syncedObs("rX", "cX")),
+      leftAssets = Seq.empty,
+      rightAssets = Seq(mkAsset("rX", "cX")),
+      syncedRight = Set("rX"), // only a leftover synced copy: no owner in the group
+    ))
+
+    assert(plan.copyRightToLeft.isEmpty)
+  }
+
+  test("D13 planner: propagation removes every synced copy and never a native one") {
+    val syncedA = mkAsset("r-synced-a", "cX")
+    val syncedB = mkAsset("r-synced-b", "cX")
+    val nativeOther = mkAsset("r-native", "c-other")
+    val plan = computeMergePlan(mkInput(
+      pair = basePair.copy(propagateDeletes = true),
+      baselineLeft = Vector(obs("lX", "cX"), obs("l-other", "c-other")),
+      baselineRight = Vector(syncedObs("r-synced-a", "cX"), syncedObs("r-synced-b", "cX"), obs("r-native", "c-other")),
+      leftAssets = Seq(mkAsset("l-other", "c-other")),
+      rightAssets = Seq(syncedA, syncedB, nativeOther),
+      syncedRight = Set("r-synced-a", "r-synced-b"),
+    ))
+
+    assertEquals(plan.removeFromRight.map(_.id).toSet, Set("r-synced-a", "r-synced-b"))
+    assert(!plan.removeFromRight.exists(_.id == "r-native"))
+  }
+
+  test("D14/D15 planner: mass removals quarantine, whether native or synced") {
+    val nativeBaseline = (1 to 30).map(i => obs(s"l$i", s"c$i")).toVector
+    val nativeMass = computeMergePlan(mkInput(
+      baselineLeft = nativeBaseline,
+      leftAssets = Seq.empty,
+    ))
+    assert(nativeMass.isQuarantined)
+
+    val syncedBaseline = (1 to 30).map(i => syncedObs(s"r$i", s"c$i")).toVector
+    val syncedMass = computeMergePlan(mkInput(
+      baselineRight = syncedBaseline,
+      rightAssets = Seq.empty,
+    ))
+    assert(syncedMass.isQuarantined)
+    assert(syncedMass.tombstoneWrites.isEmpty && syncedMass.removeFromLeft.isEmpty)
   }
 
   test("planner: re-add on the origin side resolves the tombstone") {
@@ -585,23 +753,25 @@ class SyncSuite extends munit.FunSuite:
     val plan = computeMergePlan(mkInput(
       pair = pair,
       baselineLeft = Vector(obs("lX", "cX"), obs("l1", "c1"), obs("lY", "cY")),
-      baselineRight = Vector(obs("rX", "cX"), obs("rY", "cY")),
+      baselineRight = Vector(syncedObs("rX", "cX"), syncedObs("rY", "cY")),
       leftAssets = Seq(mkAsset("l1", "c1"), mkAsset("lY", "cY")),
       rightAssets = Seq(rightX, rightOnly),
+      syncedRight = Set("rX", "rY"),
     ))
 
     // Right-only content never flows left in left_to_right mode.
     assert(plan.copyRightToLeft.isEmpty)
-    // Left's removal of cX propagates to right.
+    // The left owned cX and deleted it: the right's synced copy goes.
     assertEquals(plan.removeFromRight, Seq(rightX))
-    // Right's removal of cY does not touch left, and cY is not pushed back to right.
+    // The right deleting its own synced copy of cY blocks it there; nothing flows back
+    // and the left keeps its copy.
     assert(plan.removeFromLeft.isEmpty)
     assert(!plan.copyLeftToRight.exists(_.checksum == "cY"))
     val rightTombstone = plan.tombstoneWrites.filter(_.originSide == "right")
     assertEquals(rightTombstone.map(w => (w.checksum, w.resolution)), Seq(("cY", None)))
   }
 
-  test("planner: add-wins holds in one-way mode, the receiver's fresh add is never deleted") {
+  test("planner: in one-way mode a receiver's native add is never deleted") {
     val pair = basePair.copy(mode = "left_to_right", propagateDeletes = true)
     val freshRight = mkAsset("rX", "cX")
     val plan = computeMergePlan(mkInput(
@@ -609,25 +779,14 @@ class SyncSuite extends munit.FunSuite:
       baselineLeft = Vector(obs("lX", "cX")),
       baselineRight = Vector.empty,
       leftAssets = Seq.empty,
-      rightAssets = Seq(freshRight), // freshly added on the right THIS run
+      rightAssets = Seq(freshRight), // natively added on the right THIS run
     ))
 
-    // Left removed cX, but the right just added it natively: no removal, and (flow
-    // right->left being disabled) no copy back either; the tombstone stays active.
+    // The left owner withdrew, but the right now owns the image: nothing is removed.
+    // The flow right->left is disabled, so it cannot come back to the left either.
     assert(plan.removeFromRight.isEmpty)
     assert(plan.copyRightToLeft.isEmpty)
-    assertEquals(plan.tombstoneWrites.map(w => (w.originSide, w.checksum, w.resolution)), Seq(("left", "cX", None)))
-  }
-
-  test("planner: trashed asset counts as removal tagged via_trash") {
-    val plan = computeMergePlan(mkInput(
-      baselineLeft = Vector(obs("lX", "cX")),
-      baselineRight = Vector(obs("rX", "cX")),
-      leftAssets = Seq(mkAsset("lX", "cX", isTrashed = true)),
-      rightAssets = Seq(mkAsset("rX", "cX")),
-    ))
-
-    assertEquals(plan.tombstoneWrites.map(w => (w.originSide, w.checksum, w.viaTrash)), Seq(("left", "cX", true)))
+    assertEquals(dispositions(plan), Seq(("left", "cX", Some("reverted"))))
   }
 
   test("planner: duplicate checksums collapse to one copy representative") {
@@ -668,19 +827,23 @@ class SyncSuite extends munit.FunSuite:
       retention = retention,
     )
 
+  /** Establishes a baseline. Assets listed in syncedIds were copies this tool synced
+    * there; everything else counts as native content owned by that instance.
+    */
   private def seedBaseline(
       repo: InMemorySyncRepository,
       pair: AlbumPair,
       left: Seq[AssetResponseDto],
       right: Seq[AssetResponseDto],
+      syncedIds: Set[String] = Set.empty,
   ): Unit =
     val runId = repo.startRun(pair.id, dryRun = false)
     repo.finalizeRun(
       runId, pair,
       tombstoneWrites = Seq.empty,
       resolutions = Seq.empty,
-      observationsLeft = left.map(a => ObservationRow(a.id, a.checksum, a.isTrashed)),
-      observationsRight = right.map(a => ObservationRow(a.id, a.checksum, a.isTrashed)),
+      observationsLeft = left.map(a => ObservationRow(a.id, a.checksum, a.isTrashed, syncedIds.contains(a.id))),
+      observationsRight = right.map(a => ObservationRow(a.id, a.checksum, a.isTrashed, syncedIds.contains(a.id))),
       applyRun = true,
     )
 
@@ -816,13 +979,14 @@ class SyncSuite extends munit.FunSuite:
     val pair = basePair.copy(propagateDeletes = true)
 
     val goneLeft = mkAsset("l-gone", "chk-gone")
-    // Owner-native asset on the right: the sync user cannot remove it.
-    val ownerNativeRight = mkAsset("r-native", "chk-gone")
+    // A synced copy the API nevertheless refuses to remove (e.g. permissions changed).
+    val stuckRight = mkAsset("r-synced", "chk-gone")
 
-    seedBaseline(repo, pair, Seq(goneLeft), Seq(ownerNativeRight))
-    api.markNonRemovable(ownerNativeRight.id)
+    seedBaseline(repo, pair, Seq(goneLeft), Seq(stuckRight), syncedIds = Set(stuckRight.id))
+    repo.seedUploadedAsset(rightPeer.id, stuckRight.id, stuckRight.checksum)
+    api.markNonRemovable(stuckRight.id)
     api.setAlbumAssets(leftPeer.baseUrl, pair.leftAlbumId, Seq.empty)
-    api.setAlbumAssets(rightPeer.baseUrl, pair.rightAlbumId, Seq(ownerNativeRight))
+    api.setAlbumAssets(rightPeer.baseUrl, pair.rightAlbumId, Seq(stuckRight))
 
     runSync(repo, api, pair)
 
@@ -910,28 +1074,46 @@ class SyncSuite extends munit.FunSuite:
     assertEquals(repo.events.count(_.eventType == "removal_detected"), 1)
   }
 
-  test("executor: no trash without provenance, favorites and archived are protected") {
+  test("executor: a favorited synced copy is removed from the album but never trashed") {
     val repo = InMemorySyncRepository()
     val api = FakeImmichApi()
     val pair = basePair.copy(propagateDeletes = true)
 
-    val goneLeftA = mkAsset("l-a", "chk-a")
-    val goneLeftB = mkAsset("l-b", "chk-b")
-    val rightA = mkAsset("r-a", "chk-a") // no provenance: user-originated
-    val rightB = mkAsset("r-b", "chk-b", isFavorite = true) // provenance but favorited
+    val goneLeft = mkAsset("l-b", "chk-b")
+    val favoritedRight = mkAsset("r-b", "chk-b", isFavorite = true) // synced, but marked
 
-    seedBaseline(repo, pair, Seq(goneLeftA, goneLeftB), Seq(rightA, rightB))
-    repo.seedUploadedAsset(rightPeer.id, rightB.id, rightB.checksum)
+    seedBaseline(repo, pair, Seq(goneLeft), Seq(favoritedRight), syncedIds = Set(favoritedRight.id))
+    repo.seedUploadedAsset(rightPeer.id, favoritedRight.id, favoritedRight.checksum)
 
     api.setAlbumAssets(leftPeer.baseUrl, pair.leftAlbumId, Seq.empty)
-    api.setAlbumAssets(rightPeer.baseUrl, pair.rightAlbumId, Seq(rightA, rightB))
+    api.setAlbumAssets(rightPeer.baseUrl, pair.rightAlbumId, Seq(favoritedRight))
 
     runSync(repo, api, pair)
 
-    assertEquals(api.removeFromAlbumCalls.size, 1)
-    assertEquals(api.removeFromAlbumCalls.head._3.toSet, Set(rightA.id, rightB.id))
+    assertEquals(api.removeFromAlbumCalls.head._3, Seq(favoritedRight.id))
     assert(api.trashCalls.isEmpty)
     assertEquals(repo.deletions.count(_.action == "trash"), 0)
+  }
+
+  test("executor: a native copy on the other side is never touched (co-owner)") {
+    val repo = InMemorySyncRepository()
+    val api = FakeImmichApi()
+    val pair = basePair.copy(propagateDeletes = true)
+
+    val goneLeft = mkAsset("l-a", "chk-a")
+    val nativeRight = mkAsset("r-a", "chk-a") // no provenance: the right owns it too
+
+    seedBaseline(repo, pair, Seq(goneLeft), Seq(nativeRight))
+    api.setAlbumAssets(leftPeer.baseUrl, pair.leftAlbumId, Seq.empty)
+    api.setAlbumAssets(rightPeer.baseUrl, pair.rightAlbumId, Seq(nativeRight))
+
+    runSync(repo, api, pair)
+
+    // Withdrawal, not deletion: nothing is removed and the image flows back to the left.
+    assert(api.removeFromAlbumCalls.isEmpty)
+    assert(api.trashCalls.isEmpty)
+    assertEquals(api.uploadCalls.size, 1)
+    assertEquals(repo.tombstones((pair.id, "left", goneLeft.id)).resolution, Some("reverted"))
   }
 
   test("executor: asset still referenced by another album is not trashed") {
@@ -942,7 +1124,7 @@ class SyncSuite extends munit.FunSuite:
     val goneLeft = mkAsset("l-gone", "chk-gone")
     val stillRight = mkAsset("r-gone", "chk-gone")
 
-    seedBaseline(repo, pair, Seq(goneLeft), Seq(stillRight))
+    seedBaseline(repo, pair, Seq(goneLeft), Seq(stillRight), syncedIds = Set(stillRight.id))
     repo.seedUploadedAsset(rightPeer.id, stillRight.id, stillRight.checksum)
     api.setAlbumsContaining(stillRight.id, Seq("some-other-album"))
 
@@ -963,7 +1145,8 @@ class SyncSuite extends munit.FunSuite:
     val goneLeft = mkAsset("l-gone", "chk-gone")
     val stillRight = mkAsset("r-gone", "chk-gone")
 
-    seedBaseline(repo, pair, Seq(goneLeft), Seq(stillRight))
+    seedBaseline(repo, pair, Seq(goneLeft), Seq(stillRight), syncedIds = Set(stillRight.id))
+    repo.seedUploadedAsset(rightPeer.id, stillRight.id, stillRight.checksum)
     api.setAlbumAssets(leftPeer.baseUrl, pair.leftAlbumId, Seq.empty)
     api.setAlbumAssets(rightPeer.baseUrl, pair.rightAlbumId, Seq(stillRight))
 
@@ -1047,23 +1230,38 @@ class SyncSuite extends munit.FunSuite:
     assert(repo.quarantined.isEmpty)
   }
 
-  test("executor: failed fetch records no observations and a null-safe message") {
+  test("executor: a failed fetch aborts before the run starts, leaving no state") {
     val repo = InMemorySyncRepository()
     val api = FakeImmichApi()
 
     api.failAlbumGet(leftPeer.baseUrl, basePair.leftAlbumId, RuntimeException("boom"))
 
-    intercept[RuntimeException] {
-      runSync(repo, api)
-    }
+    // Albums are read before a run is opened, so an unreachable peer can never be
+    // mistaken for an empty album (and leaves no half-finished run behind).
+    val error = intercept[RuntimeException](runSync(repo, api))
+    assertEquals(error.getMessage, "boom")
+    assert(repo.runs.isEmpty)
+    assert(repo.observations.isEmpty)
+    assert(repo.tombstones.isEmpty)
+  }
+
+  test("executor: a failure while applying marks the run failed, null-safe") {
+    val repo = InMemorySyncRepository()
+    val api = FakeImmichApi()
+    val pair = basePair.copy(mode = "left_to_right", forceAdditive = true)
+
+    api.setAlbumAssets(leftPeer.baseUrl, pair.leftAlbumId, Seq(mkAsset("l1", "c1")))
+    api.setAlbumAssets(rightPeer.baseUrl, pair.rightAlbumId, Seq.empty)
+    api.failUpload(RuntimeException("upload exploded"))
+
+    val error = intercept[RuntimeException](runSync(repo, api, pair))
+    assertEquals(error.getMessage, "upload exploded")
     assertEquals(repo.runs(1L).status, "failed")
-    assertEquals(repo.runs(1L).message, Some("boom"))
+    assertEquals(repo.runs(1L).message, Some("upload exploded"))
     assert(repo.observations.isEmpty)
 
-    api.failAlbumGet(leftPeer.baseUrl, basePair.leftAlbumId, NullPointerException())
-    intercept[NullPointerException] {
-      runSync(repo, api)
-    }
+    api.failUpload(NullPointerException())
+    intercept[NullPointerException](runSync(repo, api, pair))
     assertEquals(repo.runs(2L).status, "failed")
     assert(repo.runs(2L).message.exists(_.contains("NullPointerException")))
   }
@@ -1075,7 +1273,8 @@ class SyncSuite extends munit.FunSuite:
 
     val goneLeft = mkAsset("l-gone", "chk-gone")
     val stillRight = mkAsset("r-gone", "chk-gone")
-    seedBaseline(repo, pair, Seq(goneLeft), Seq(stillRight))
+    seedBaseline(repo, pair, Seq(goneLeft), Seq(stillRight), syncedIds = Set(stillRight.id))
+    repo.seedUploadedAsset(rightPeer.id, stillRight.id, stillRight.checksum)
     val baselineRunId = repo.findPreviousBaselineRunId(pair.id).get
 
     api.setAlbumAssets(leftPeer.baseUrl, pair.leftAlbumId, Seq.empty)
@@ -1098,6 +1297,150 @@ class SyncSuite extends munit.FunSuite:
     val removalEvents = repo.events.filter(_.eventType == "removal_propagated")
     assertEquals(removalEvents.size, 1)
     assert(removalEvents.head.payloadText.contains("\"apply_writes\":false"))
+  }
+
+  test("E4 executor: the baseline reflects what the run left behind, so nothing phantoms") {
+    val repo = InMemorySyncRepository()
+    val api = FakeImmichApi()
+    val pair = basePair.copy(propagateDeletes = true, maxRemovalCount = Some(1))
+
+    val goneLeft = mkAsset("l-gone", "chk-gone")
+    val syncedRight = mkAsset("r-gone", "chk-gone")
+    val keptLeft = mkAsset("l-keep", "chk-keep")
+    val keptRight = mkAsset("r-keep", "chk-keep")
+
+    seedBaseline(repo, pair, Seq(keptLeft, goneLeft), Seq(keptRight, syncedRight), syncedIds = Set(syncedRight.id))
+    repo.seedUploadedAsset(rightPeer.id, syncedRight.id, syncedRight.checksum)
+    api.setAlbumAssets(leftPeer.baseUrl, pair.leftAlbumId, Seq(keptLeft))
+    api.setAlbumAssets(rightPeer.baseUrl, pair.rightAlbumId, Seq(keptRight, syncedRight))
+
+    runSync(repo, api, pair)
+    val firstRunId = repo.runs.keys.max
+    assertEquals(api.removeFromAlbumCalls.size, 1)
+
+    // The removal we just performed is not in the baseline we recorded...
+    val rightObservations = repo.observations.filter(o => o.runId == firstRunId && o.side == "right").map(_.peerAssetId).toSet
+    assertEquals(rightObservations, Set(keptRight.id))
+
+    // ...so the next run sees no removal at all (before the fix this looked like a user
+    // deletion of every propagated asset and tripped the circuit breaker).
+    api.setAlbumAssets(rightPeer.baseUrl, pair.rightAlbumId, Seq(keptRight))
+    runSync(repo, api, pair)
+    val secondRunId = repo.runs.keys.max
+    assertEquals(repo.runs(secondRunId).status, "success")
+    assertEquals(repo.events.count(e => e.runId == secondRunId && e.eventType == "removal_detected"), 0)
+    assert(repo.quarantined.isEmpty)
+  }
+
+  test("E4 executor: uploaded assets are in the baseline, so they are no phantom adds") {
+    val repo = InMemorySyncRepository()
+    val api = FakeImmichApi()
+    val pair = basePair.copy(mode = "left_to_right", forceAdditive = true)
+
+    api.setAlbumAssets(leftPeer.baseUrl, pair.leftAlbumId, Seq(mkAsset("l1", "c1")))
+    api.setAlbumAssets(rightPeer.baseUrl, pair.rightAlbumId, Seq.empty)
+    api.enqueueUploadResult(UploadResult("r-new", "created"))
+
+    runSync(repo, api, pair)
+
+    val runId = repo.runs.keys.max
+    val rightRows = repo.observations.filter(o => o.runId == runId && o.side == "right")
+    assertEquals(rightRows.map(r => (r.peerAssetId, r.checksum, r.isTrashed)).toList, List(("r-new", "c1", false)))
+    // Recorded as a synced copy, which is what makes deletion propagation correct later.
+    assert(rightRows.forall(_.isTrashed == false))
+    assertEquals(repo.getRunObservations(runId, "right").map(_.synced).toSet, Set(true))
+  }
+
+  test("E5 executor: a co-owned image deleted by one owner does not flap in a 3-album group") {
+    val repo = InMemorySyncRepository()
+    val api = FakeImmichApi()
+    val thirdPeer = SyncPeer(12L, "third", "http://third.local", enabled = true)
+
+    // A and B own the image natively; C holds a synced copy.
+    val onA = mkAsset("a1", "chk")
+    val onB = mkAsset("b1", "chk")
+    val onC = mkAsset("c1", "chk")
+
+    def snapshot(assets: Seq[AssetResponseDto], synced: Set[String]) =
+      EndpointSnapshot(assets, OwnershipView(synced))
+
+    def runGroup(
+        aAssets: Seq[AssetResponseDto],
+        bAssets: Seq[AssetResponseDto],
+        pairs: Seq[(AlbumPair, SyncPeer, SyncPeer, EndpointSnapshot, EndpointSnapshot)],
+    ): Unit =
+      val groupOwned = pairs.flatMap((_, _, _, l, r) => l.nativeChecksums ++ r.nativeChecksums).toSet
+      pairs.foreach { (pair, left, right, leftSnap, rightSnap) =>
+        executePairSyncWithSnapshot(
+          pair = pair, leftPeer = left, rightPeer = right,
+          leftSnapshot = leftSnap, rightSnapshot = rightSnap, groupOwned = groupOwned,
+          applyWrites = true, repo = repo, api = api, resolveApiKey = _ => "key",
+        )
+      }
+
+    val pairAB = basePair.copy(id = 1L, name = "a-b", propagateDeletes = true,
+      leftPeerId = leftPeer.id, leftAlbumId = "album-a", rightPeerId = rightPeer.id, rightAlbumId = "album-b", forceAdditive = false)
+    val pairAC = basePair.copy(id = 2L, name = "a-c", propagateDeletes = true,
+      leftPeerId = leftPeer.id, leftAlbumId = "album-a", rightPeerId = thirdPeer.id, rightAlbumId = "album-c", forceAdditive = false)
+    val pairBC = basePair.copy(id = 3L, name = "b-c", propagateDeletes = true,
+      leftPeerId = rightPeer.id, leftAlbumId = "album-b", rightPeerId = thirdPeer.id, rightAlbumId = "album-c", forceAdditive = false)
+
+    Seq(pairAB, pairAC, pairBC).foreach { p =>
+      val (leftAsset, rightAsset) = p.name match {
+        case "a-b" => (Seq(onA), Seq(onB))
+        case "a-c" => (Seq(onA), Seq(onC))
+        case _     => (Seq(onB), Seq(onC))
+      }
+      seedBaseline(repo, p, leftAsset, rightAsset, syncedIds = Set(onC.id))
+    }
+    repo.seedUploadedAsset(thirdPeer.id, onC.id, onC.checksum)
+    api.setAlbumAssets(leftPeer.baseUrl, "album-a", Seq.empty) // A deleted its copy
+    api.setAlbumAssets(rightPeer.baseUrl, "album-b", Seq(onB))
+    api.setAlbumAssets(thirdPeer.baseUrl, "album-c", Seq(onC))
+
+    // Phase 1: A (a co-owner) deletes. B still owns the image, so nothing is removed
+    // anywhere — in particular the pair whose other side is a non-owner must not remove
+    // C's copy only for another pair to re-add it (the flapping bug).
+    runGroup(Seq.empty, Seq(onB), Seq(
+      (pairAB, leftPeer, rightPeer, snapshot(Seq.empty, Set.empty), snapshot(Seq(onB), Set.empty)),
+      (pairAC, leftPeer, thirdPeer, snapshot(Seq.empty, Set.empty), snapshot(Seq(onC), Set(onC.id))),
+      (pairBC, rightPeer, thirdPeer, snapshot(Seq(onB), Set.empty), snapshot(Seq(onC), Set(onC.id))),
+    ))
+    assert(api.removeFromAlbumCalls.isEmpty, s"nothing may be removed while an owner remains: ${api.removeFromAlbumCalls}")
+    assert(api.trashCalls.isEmpty)
+
+    // Phase 2: B, the last owner, deletes too. Now the synced copy on C goes.
+    runGroup(Seq.empty, Seq.empty, Seq(
+      (pairAB, leftPeer, rightPeer, snapshot(Seq.empty, Set.empty), snapshot(Seq.empty, Set.empty)),
+      (pairAC, leftPeer, thirdPeer, snapshot(Seq.empty, Set.empty), snapshot(Seq(onC), Set(onC.id))),
+      (pairBC, rightPeer, thirdPeer, snapshot(Seq.empty, Set.empty), snapshot(Seq(onC), Set(onC.id))),
+    ))
+    assert(api.removeFromAlbumCalls.nonEmpty, "the last owner's deletion must reach the synced copy")
+    assertEquals(api.removeFromAlbumCalls.map(_._3).flatten.toSet, Set(onC.id))
+    assertEquals(api.removeFromAlbumCalls.map(_._1).toSet, Set(thirdPeer.baseUrl))
+  }
+
+  test("E6 executor: an image nobody owns any more is kept, never swept") {
+    val repo = InMemorySyncRepository()
+    val api = FakeImmichApi()
+    val pair = basePair.copy(propagateDeletes = true)
+
+    // Both sides hold only synced copies: their owner left the group (its pairs were
+    // disabled), so no owner is visible. Nothing was deleted, so nothing may be removed.
+    val leftCopy = mkAsset("l-copy", "chk-orphaned")
+    val rightCopy = mkAsset("r-copy", "chk-orphaned")
+
+    seedBaseline(repo, pair, Seq(leftCopy), Seq(rightCopy), syncedIds = Set(leftCopy.id, rightCopy.id))
+    repo.seedUploadedAsset(leftPeer.id, leftCopy.id, leftCopy.checksum)
+    repo.seedUploadedAsset(rightPeer.id, rightCopy.id, rightCopy.checksum)
+    api.setAlbumAssets(leftPeer.baseUrl, pair.leftAlbumId, Seq(leftCopy))
+    api.setAlbumAssets(rightPeer.baseUrl, pair.rightAlbumId, Seq(rightCopy))
+
+    runSync(repo, api, pair)
+
+    assert(api.removeFromAlbumCalls.isEmpty)
+    assert(api.trashCalls.isEmpty)
+    assert(repo.deletions.isEmpty)
   }
 
   test("executor: first apply run clears force_additive") {

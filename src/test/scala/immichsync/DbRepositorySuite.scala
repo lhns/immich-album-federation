@@ -449,6 +449,114 @@ class DbRepositorySuite extends munit.FunSuite:
     }
   }
 
+  test("V3 backfills the synced flag from provenance and round-trips it") {
+    withDb { db =>
+      val (leftPeer, rightPeer) = seedPeers(db)
+      val pair = seedAnnotationPair(db, leftPeer, rightPeer)
+      val repo = DbSyncRepository(db)
+
+      // A synced copy (provenance) and native content on the same side.
+      val runId = repo.startRun(pair.id, dryRun = false)
+      repo.recordUploadedAsset(runId, pair.id, rightPeer.id, "r-synced", "chk-synced")
+      repo.finalizeRun(
+        runId, pair, Seq.empty, Seq.empty,
+        observationsLeft = Seq(ObservationRow("l-native", "chk-native", false, synced = false)),
+        observationsRight = Seq(ObservationRow("r-synced", "chk-synced", false, synced = true)),
+        applyRun = true,
+      )
+
+      // The flag survives the round-trip, which is what deletion propagation relies on.
+      assertEquals(connect(db.xa)(loadRunObservations(runId, "right")).map(_.synced), Vector(true))
+      assertEquals(connect(db.xa)(loadRunObservations(runId, "left")).map(_.synced), Vector(false))
+
+      // Simulate a pre-V3 row (flag defaulted to false) and re-run the migration's
+      // backfill logic: provenance decides.
+      transact(db.xa):
+        sql"UPDATE asset_observation SET synced = FALSE".update.run()
+        sql"""
+            UPDATE asset_observation o
+            SET synced = TRUE
+            WHERE EXISTS (
+              SELECT 1 FROM uploaded_asset u JOIN album_pair p ON p.id = o.pair_id
+              WHERE u.asset_id = o.peer_asset_id
+              AND u.peer_id = CASE WHEN o.side = 'left' THEN p.left_peer_id ELSE p.right_peer_id END
+            )
+          """.update.run()
+      assertEquals(connect(db.xa)(loadRunObservations(runId, "right")).map(_.synced), Vector(true))
+      assertEquals(connect(db.xa)(loadRunObservations(runId, "left")).map(_.synced), Vector(false))
+    }
+  }
+
+  test("unblockChecksum lifts a block so the image syncs again, and reports the pairs") {
+    withDb { db =>
+      val (leftPeer, rightPeer) = seedPeers(db)
+      val pair = seedAnnotationPair(db, leftPeer, rightPeer)
+      val repo = DbSyncRepository(db)
+
+      // A block: the left deleted its synced copy of chk-blocked.
+      transact(db.xa):
+        upsertTombstone(pair.id, TombstoneWrite("left", "l-gone", "chk-blocked", viaTrash = false, resolution = None), true)
+      assertEquals(connect(db.xa)(selectActiveTombstones(pair.id)).map(_.checksum), Vector("chk-blocked"))
+
+      // An unknown checksum affects nothing.
+      assertEquals(transact(db.xa)(unblockChecksum("chk-unknown")), Vector.empty)
+
+      val affected = transact(db.xa)(unblockChecksum("chk-blocked"))
+      assertEquals(affected, Vector(pair.name))
+      assert(connect(db.xa)(selectActiveTombstones(pair.id)).isEmpty)
+      val resolution = connect(db.xa):
+        sql"SELECT resolution FROM tombstone WHERE checksum = 'chk-blocked'".query[Option[String]].run().head
+      assertEquals(resolution, Some("unblocked"))
+
+      // The image is no longer blocked, so the planner syncs it from the owner again.
+      val api = FakeImmichApi()
+      val owned = mkAsset("r-owner", "chk-blocked")
+      api.setAlbumAssets(leftPeer.baseUrl, "album-left", Seq.empty)
+      api.setAlbumAssets(rightPeer.baseUrl, "album-right", Seq(owned))
+      api.setAssetBytes(owned.id, Array[Byte](7))
+      runSync(db, api, connect(db.xa)(loadAllPairs()).head, leftPeer, rightPeer)
+      assertEquals(api.uploadCalls.size, 1)
+    }
+  }
+
+  test("ownership on H2: the last owner's deletion removes only the synced copy") {
+    withDb { db =>
+      val (leftPeer, rightPeer) = seedPeers(db)
+      var pair = seedAnnotationPair(db, leftPeer, rightPeer)
+      val repo = DbSyncRepository(db)
+      val api = FakeImmichApi()
+
+      val nativeLeft = mkAsset("l-native", "chk")
+      val syncedRight = mkAsset("r-synced", "chk")
+
+      // Baseline: the left owns the image, the right holds a synced copy.
+      val seedRun = repo.startRun(pair.id, dryRun = false)
+      repo.recordUploadedAsset(seedRun, pair.id, rightPeer.id, syncedRight.id, syncedRight.checksum)
+      repo.finalizeRun(
+        seedRun, pair, Seq.empty, Seq.empty,
+        observationsLeft = Seq(ObservationRow(nativeLeft.id, "chk", false, synced = false)),
+        observationsRight = Seq(ObservationRow(syncedRight.id, "chk", false, synced = true)),
+        applyRun = true,
+      )
+      transact(db.xa):
+        sql"UPDATE album_pair SET force_additive = FALSE WHERE id = ${pair.id}".update.run()
+      pair = connect(db.xa)(loadAllPairs()).head
+
+      // The owner deletes; nobody else owns the image.
+      api.setAlbumAssets(leftPeer.baseUrl, "album-left", Seq.empty)
+      api.setAlbumAssets(rightPeer.baseUrl, "album-right", Seq(syncedRight))
+      runSync(db, api, pair, leftPeer, rightPeer)
+
+      assertEquals(api.removeFromAlbumCalls.map(_._3).flatten.toList, List(syncedRight.id))
+      val logged = connect(db.xa):
+        sql"SELECT asset_id, action FROM deletion_log ORDER BY id".query[(String, String)].run()
+      assertEquals(logged, Vector((syncedRight.id, "album_remove"), (syncedRight.id, "trash")))
+      val resolutions = connect(db.xa):
+        sql"SELECT resolution FROM tombstone WHERE pair_id = ${pair.id}".query[Option[String]].run()
+      assertEquals(resolutions, Vector(Some("propagated")))
+    }
+  }
+
   test("abandoned running runs are marked aborted at startup and become prunable") {
     withDb { db =>
       val (leftPeer, rightPeer) = seedPeers(db)

@@ -41,9 +41,12 @@ def parseCsvSet(raw: String): Set[String] =
     .toSet
 
 def parseArgs(args: Array[String]): CliConfig =
-  args.foldLeft(CliConfig(dryRun = false, pairFilter = None, rearmPairs = List.empty, discoverOnly = false, configFile = None)) {
+  args.foldLeft(CliConfig(dryRun = false, pairFilter = None, rearmPairs = List.empty, unblockAssetIds = List.empty, discoverOnly = false, configFile = None)) {
     case (acc, "--dry-run") => acc.copy(dryRun = true)
     case (acc, "--discover") => acc.copy(discoverOnly = true)
+    case (acc, arg) if arg.startsWith("--unblock=") =>
+      val assetId = arg.stripPrefix("--unblock=").trim
+      if (assetId.isEmpty) acc else acc.copy(unblockAssetIds = acc.unblockAssetIds :+ assetId)
     case (acc, arg) if arg.startsWith("--config=") =>
       acc.copy(configFile = Some(arg.stripPrefix("--config=").trim).filter(_.nonEmpty))
     case (acc, arg) if arg.startsWith("--pair=") =>
@@ -182,6 +185,34 @@ def main(args: String*): Unit =
       println(s"[rearm] pair '$name' is quarantined (${reason.getOrElse("unknown reason")}). To re-arm: $hint")
     }
 
+    // Unblock an image that was blocked because someone deleted their synced copy of it.
+    // Input is an asset id (what the Immich URL bar shows) of a copy that still exists on
+    // any peer; it is resolved to the content checksum the blocks are keyed by.
+    def unblockAssets(assetIds: Seq[String]): Unit =
+      if (assetIds.nonEmpty) {
+        val peers = connect(db.xa)(loadEnabledPeers())
+        assetIds.foreach { assetId =>
+          val checksum = peers.view
+            .flatMap { peer =>
+              try Some(api.assetInfo(ImmichServer(peer.baseUrl, resolveApiKey(peer)), assetId).checksum)
+              catch { case NonFatal(_) => None } // not on this peer
+            }
+            .headOption
+          checksum match {
+            case None =>
+              println(s"[unblock] asset '$assetId' was not found on any enabled peer")
+            case Some(checksum) if !applyWrites =>
+              println(s"[unblock] dry run: would unblock the image of asset '$assetId'")
+            case Some(checksum) =>
+              val affected = transact(db.xa)(unblockChecksum(checksum))
+              if (affected.isEmpty) println(s"[unblock] the image of asset '$assetId' was not blocked anywhere")
+              else println(s"[unblock] unblocked the image of asset '$assetId' for pair(s): ${affected.mkString(", ")}")
+          }
+        }
+      }
+
+    unblockAssets(cli.unblockAssetIds ++ sys.env.get("IMMICH_SYNC_UNBLOCK").map(parseCsvSet).getOrElse(Set.empty).toSeq.sorted)
+
     def syncCycle(): Unit =
       runAnnotationDiscovery(db, api, resolveApiKey, applyWrites = applyWrites)
 
@@ -200,31 +231,51 @@ def main(args: String*): Unit =
         // pause) are skipped, not disabled: they resume untouched when re-enabled.
         val (runnable, skipped) = pairs.partition(p => peerById.contains(p.leftPeerId) && peerById.contains(p.rightPeerId))
         skipped.foreach(p => println(s"[pair=${p.name}] skipped: peer disabled or missing"))
-        // Pairs sharing an album endpoint (same-instance groups) serialize on it;
-        // disjoint pairs run in parallel. The same pair can never overlap with itself:
-        // cycles are sequential (the interval sleep starts after all pairs joined).
-        val endpointLocks = new EndpointLocks
-        parMap(runnable, pairConcurrency) { pair =>
-          val leftPeer = peerById(pair.leftPeerId)
-          val rightPeer = peerById(pair.rightPeerId)
+        def serverFor(peer: SyncPeer) = ImmichServer(peer.baseUrl, resolveApiKey(peer))
 
-          try endpointLocks.withLocks(Seq(pair.leftPeerId -> pair.leftAlbumId, pair.rightPeerId -> pair.rightAlbumId)) {
-            executePairSync(
-              db = db,
-              api = api,
-              pair = pair,
-              leftPeer = leftPeer,
-              rightPeer = rightPeer,
-              resolveApiKey = resolveApiKey,
-              applyWrites = applyWrites,
-              thresholds = thresholds,
-              transferConcurrency = transferConcurrency,
-              retention = retention,
-            )
-            println(s"[pair=${pair.name}] completed")
+        // Ownership groups: every album transitively linked by enabled pairs. Deletion
+        // decisions need group-wide ownership, so a group's albums are fetched once up
+        // front and all its pairs are planned against that shared snapshot. Groups are
+        // independent of each other, so they run concurrently; within a group, pairs
+        // sharing an album still serialize on it (a pair never overlaps itself either:
+        // cycles are sequential).
+        val endpointLocks = new EndpointLocks
+        parMap(ownershipComponents(runnable), pairConcurrency) { component =>
+          val groupLabel = component.map(_.name).sorted.mkString(", ")
+          try {
+            // A failed fetch aborts the whole group: partial ownership must never drive
+            // a deletion (an unreachable peer would look like it deleted everything).
+            val snapshots = snapshotEndpoints(db, api, component, peerById, serverFor)
+            val groupOwned = snapshots.values.flatMap(_.nativeChecksums).toSet
+
+            component.foreach { pair =>
+              val leftPeer = peerById(pair.leftPeerId)
+              val rightPeer = peerById(pair.rightPeerId)
+              try endpointLocks.withLocks(Seq(pair.leftPeerId -> pair.leftAlbumId, pair.rightPeerId -> pair.rightAlbumId)) {
+                executePairSyncWithSnapshot(
+                  pair = pair,
+                  leftPeer = leftPeer,
+                  rightPeer = rightPeer,
+                  leftSnapshot = snapshots(pair.leftPeerId -> pair.leftAlbumId),
+                  rightSnapshot = snapshots(pair.rightPeerId -> pair.rightAlbumId),
+                  groupOwned = groupOwned,
+                  applyWrites = applyWrites,
+                  repo = DbSyncRepository(db),
+                  api = api,
+                  resolveApiKey = resolveApiKey,
+                  thresholds = thresholds,
+                  transferConcurrency = transferConcurrency,
+                  retention = retention,
+                )
+                println(s"[pair=${pair.name}] completed")
+              } catch {
+                case NonFatal(e) =>
+                  println(s"[pair=${pair.name}] failed: ${Option(e.getMessage).getOrElse(e.toString)}")
+              }
+            }
           } catch {
             case NonFatal(e) =>
-              println(s"[pair=${pair.name}] failed: ${Option(e.getMessage).getOrElse(e.toString)}")
+              println(s"[group=$groupLabel] skipped: ${Option(e.getMessage).getOrElse(e.toString)}")
           }
         }
 
