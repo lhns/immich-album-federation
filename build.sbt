@@ -17,7 +17,10 @@ lazy val root = (project in file("."))
       "org.flywaydb" % "flyway-core" % "13.0.0",
       "org.flywaydb" % "flyway-database-postgresql" % "13.0.0",
       "org.virtuslab" %% "scala-yaml" % "0.3.2",
-      "com.softwaremill.ox" %% "core" % "1.0.5",
+      "com.softwaremill.ox" %% "core" % "1.0.6",
+      // Peer-to-peer transport: QUIC connections dialed by Ed25519 public key.
+      // Ships prebuilt glibc/macOS/Windows natives; no Rust toolchain needed.
+      "computer.iroh" % "iroh" % "1.1.0",
       "ch.qos.logback" % "logback-classic" % "1.5.38" % Runtime,
       "org.scalameta" %% "munit" % "1.3.4" % Test,
       "com.h2database" % "h2" % "2.4.240" % Test,
