@@ -1,10 +1,10 @@
 package immichsync.federation
 
-// Temporary diagnostic: does a single relay-less endpoint bind at all on this platform?
-// Deleted once the spike works. Kept to ONE attempt: after a failed bind the native
-// library appears to wedge, so repeated attempts in one JVM hang.
+// Temporary diagnostic for the transport spike: can a relay-less endpoint bind at all?
+// Written against the iroh 1.0.0 API (Endpoint.bind(EndpointOptions)), which differs
+// from 1.1.0's builder. Deleted once the transport question is settled.
 
-import computer.iroh.{EndpointBuilder, IrohException, RelayMode}
+import computer.iroh.{Endpoint, EndpointOptions, IrohException, RelayMode}
 
 import java.nio.charset.StandardCharsets.UTF_8
 import scala.jdk.CollectionConverters.*
@@ -12,18 +12,21 @@ import scala.jdk.CollectionConverters.*
 class IrohDiagnosticSuite extends munit.FunSuite:
   override def munitTimeout = scala.concurrent.duration.Duration(60, "s")
 
-  test("a relay-less endpoint binds") {
-    val builder = new EndpointBuilder()
+  test("a relay-less endpoint binds (iroh 1.0.0 API)") {
     try {
-      builder.secretKey(Array.fill[Byte](32)(1))
-      builder.alpns(List("immich-album-federation/1".getBytes(UTF_8)).asJava)
-      builder.relayMode(RelayMode.Companion.disabled())
-      builder.bindAddr("127.0.0.1:0")
-      val endpoint = suspending[computer.iroh.Endpoint](builder.bind(_))
+      val options = new EndpointOptions(
+        computer.iroh.Iroh_ffiKt.presetMinimal(),     // no n0 relays, no discovery
+        "127.0.0.1:0",                                // bindAddr
+        Array.fill[Byte](32)(1),                      // secretKey seed
+        List("immich-album-federation/1".getBytes(UTF_8)).asJava,
+        RelayMode.Companion.disabled(),
+        null,                                         // no protocol handlers
+      )
+      val endpoint = suspending[Endpoint](Endpoint.Companion.bind(options, _))
       println(s"[OK] bound, sockets=${endpoint.boundSockets().asScala.toList}, id=${endpoint.id()}")
       suspendingUnit(endpoint.shutdown(_))
       endpoint.close()
     } catch {
-      case e: IrohException => fail(s"[FAIL] kind=${e.kind()} debug=${e.debugMessage()}")
+      case e: IrohException => fail(s"[FAIL] ${e.getClass.getName}: ${e.message()}")
     }
   }
