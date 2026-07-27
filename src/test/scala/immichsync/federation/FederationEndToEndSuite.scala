@@ -59,10 +59,26 @@ final class StatefulImmich extends ImmichApi:
     albums.getOrElse(albumId, mutable.LinkedHashSet.empty).flatMap(library.get).map(_.checksum).toSet
   }
 
+  private val descriptions = mutable.Map.empty[String, String]
+
+  /** Album descriptions are real state here, because discovery reads and rewrites them. */
+  def setDescription(albumId: String, description: String): Unit = synchronized {
+    descriptions(albumId) = description
+    albums.getOrElseUpdate(albumId, mutable.LinkedHashSet.empty): Unit
+  }
+
+  def description(albumId: String): String = synchronized(descriptions.getOrElse(albumId, ""))
+
   override def serverVersion(server: ImmichServer): String = "v3.0.0-test"
   override def currentUserId(server: ImmichServer): Option[String] = Some("user-sync")
-  override def listAlbums(server: ImmichServer): Seq[AlbumSummary] = Nil
-  override def updateAlbumDescription(album: Album, description: String): Unit = ()
+
+  override def listAlbums(server: ImmichServer): Seq[AlbumSummary] = synchronized {
+    albums.keys.toSeq.sorted.map(id => AlbumSummary(id, id, descriptions.getOrElse(id, ""), None))
+  }
+
+  override def updateAlbumDescription(album: Album, description: String): Unit = synchronized {
+    descriptions(album.id) = description
+  }
 
   override def albumGetAssets(album: Album): Seq[AssetResponseDto] = synchronized {
     albums.getOrElse(album.id, mutable.LinkedHashSet.empty).toSeq.flatMap(library.get)
@@ -174,6 +190,17 @@ class FederationEndToEndSuite extends munit.FunSuite:
 
     def group: FedGroup = store.listEnabledGroups().head
 
+    /** Runs a discovery pass, which is what acts on federation directives in descriptions. */
+    def discover(applyWrites: Boolean = true): Unit =
+      runAnnotationDiscovery(
+        db,
+        immich,
+        _ => "key",
+        applyWrites = applyWrites,
+        federation = () =>
+          if (!applyWrites) DryRunIntentHandler else NodeIntentHandler(node, store, db),
+      )
+
     /** Runs a cycle, twice if asked, since the first run of a group is additive only. */
     def cycle(times: Int = 1): GroupSyncResult =
       var last: GroupSyncResult = null
@@ -183,6 +210,17 @@ class FederationEndToEndSuite extends munit.FunSuite:
     def close(): Unit =
       transport.close()
       db.dataSource.close()
+
+  /** Two nodes that have never met, for testing the pairing flow itself. */
+  private def withUnpairedNodes[A](f: (Node, Node) => A): A =
+    val network = new InMemoryNetwork
+    val alice = new Node("alice", network, dbCounter)
+    val bob = new Node("bob", network, dbCounter)
+    try f(alice, bob)
+    finally {
+      bob.close()
+      alice.close()
+    }
 
   private def withPairedNodes[A](f: (Node, Node) => A): A =
     val network = new InMemoryNetwork
@@ -383,6 +421,107 @@ class FederationEndToEndSuite extends munit.FunSuite:
 
       bob.cycle()
       assertEquals(bob.immich.albumContents(bob.albumId), Seq.empty, "the real run does remove it")
+    }
+  }
+
+  test("an invite pasted into a description joins the group and scrubs the secret") {
+    withUnpairedNodes { (alice, bob) =>
+      alice.immich.addNative(alice.albumId, "beach.jpg", "beach-bytes")
+      val uid = Pairing.groupUid()
+      alice.store.createGroup(uid, alice.instance.id, alice.albumId)
+      val invite = alice.node.pairing.mintInvite(alice.store.findGroupByUid(uid).get)
+
+      // Bob does the only thing a person should have to do: paste it into his album.
+      bob.immich.setDescription(bob.albumId, s"Shared album\n[sync invite:$invite]")
+      bob.discover()
+
+      assertEquals(bob.store.findGroupByUid(uid).map(_.localAlbumId), Some(bob.albumId), "bob joined the group")
+      val rewritten = bob.immich.description(bob.albumId)
+      assertEquals(rewritten, s"Shared album\n[sync group:$uid]")
+      assert(!rewritten.contains(invite), "the secret must not survive in a description others can read")
+      // And the album was not additionally stamped with a pair token.
+      assert(!rewritten.contains("[sync ") || rewritten.count(_ == '[') == 1, rewritten)
+    }
+  }
+
+  test("a second discovery pass over a joined album changes nothing") {
+    withUnpairedNodes { (alice, bob) =>
+      val uid = Pairing.groupUid()
+      alice.store.createGroup(uid, alice.instance.id, alice.albumId)
+      val invite = alice.node.pairing.mintInvite(alice.store.findGroupByUid(uid).get)
+      bob.immich.setDescription(bob.albumId, s"[sync invite:$invite]")
+      bob.discover()
+      val afterFirst = bob.immich.description(bob.albumId)
+
+      bob.discover()
+
+      assertEquals(bob.immich.description(bob.albumId), afterFirst, "the group marker is a fixed point")
+      assertEquals(bob.store.listEnabledGroups().size, 1, "and no second group appears")
+    }
+  }
+
+  test("a dry run reports the redeem but spends no invite and rewrites nothing") {
+    withUnpairedNodes { (alice, bob) =>
+      val uid = Pairing.groupUid()
+      alice.store.createGroup(uid, alice.instance.id, alice.albumId)
+      val group = alice.store.findGroupByUid(uid).get
+      val invite = alice.node.pairing.mintInvite(group)
+      val original = s"[sync invite:$invite]"
+      bob.immich.setDescription(bob.albumId, original)
+
+      bob.discover(applyWrites = false)
+
+      assertEquals(bob.immich.description(bob.albumId), original, "a preview rewrites nothing")
+      assertEquals(bob.store.listEnabledGroups(), Vector.empty, "and joins nothing")
+      // The strongest assertion: the invite is still spendable on the other node.
+      assertEquals(alice.store.pendingInviteCount(group.id), 1, "a preview must not spend a single-use invite")
+    }
+  }
+
+  test("the same invite in a second album is refused and its annotation is kept") {
+    withUnpairedNodes { (alice, bob) =>
+      val uid = Pairing.groupUid()
+      alice.store.createGroup(uid, alice.instance.id, alice.albumId)
+      val invite = alice.node.pairing.mintInvite(alice.store.findGroupByUid(uid).get)
+
+      bob.immich.setDescription(bob.albumId, s"[sync invite:$invite]")
+      bob.immich.setDescription("album-bob-second", s"[sync invite:$invite]")
+      bob.discover()
+
+      // One album joined; the other kept its annotation so the operator can see it failed.
+      assertEquals(bob.store.listEnabledGroups().size, 1)
+      val second = bob.immich.description("album-bob-second")
+      assert(second.contains("[sync invite:"), s"a refused redeem keeps its annotation: '$second'")
+    }
+  }
+
+  test("a rearm annotation clears a group quarantine and is stripped") {
+    withUnpairedNodes { (_, bob) =>
+      val uid = Pairing.groupUid()
+      val groupId = bob.store.createGroup(uid, bob.instance.id, bob.albumId)
+      bob.store.writeLocalFact(groupId, "sum-blocked", owned = false, present = false, blocked = true)
+      bob.store.quarantine(groupId, "too many removals", "rearmkey123")
+      bob.immich.setDescription(bob.albumId, s"Album\n[sync rearm:rearmkey123]\n[sync group:$uid]")
+
+      bob.discover()
+
+      val group = bob.store.findGroupByUid(uid).get
+      assertEquals(group.quarantinedAt, None, "the quarantine is cleared")
+      assert(group.forceAdditive, "the next run is additive-only")
+      val rewritten = bob.immich.description(bob.albumId)
+      assert(!rewritten.contains("rearm"), s"the key is stripped: '$rewritten'")
+      assert(rewritten.contains(s"[sync group:$uid]"), "the group marker stays")
+      assert(bob.store.findLocalFact(groupId, "sum-blocked").exists(_.blocked), "blocks survive a re-arm")
+    }
+  }
+
+  test("a group marker naming an unknown group warns and is never rewritten") {
+    withUnpairedNodes { (_, bob) =>
+      val original = "[sync group:notarealgroup]"
+      bob.immich.setDescription(bob.albumId, original)
+      bob.discover()
+      assertEquals(bob.immich.description(bob.albumId), original, "a marker is never consumed")
+      assert(bob.store.listEnabledGroups().isEmpty)
     }
   }
 
