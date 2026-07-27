@@ -158,7 +158,8 @@ def main(args: String*): Unit =
   val db = createDbRuntimeFromEnv()
   try {
     runMigrations(db)
-    val abandoned = transact(db.xa)(markAbandonedRuns())
+    val fedStore = DbFederationStore(db)
+    val abandoned = transact(db.xa)(markAbandonedRuns()) + fedStore.markAbandonedRuns()
     if (abandoned > 0) println(s"[startup] marked $abandoned abandoned run(s) from a previous process as aborted")
 
     // The config file is the only source of peers and their API keys. Keys stay in
@@ -186,8 +187,9 @@ def main(args: String*): Unit =
         if (!applyWrites) {
           println(s"[rearm] dry run: key '$key' left untouched")
         } else {
-          transact(db.xa)(rearmByKey(key)) match {
-            case Some(name) => println(s"[rearm] re-armed pair '$name', next apply run is additive-only")
+          transact(db.xa)(rearmByKey(key)).map(name => s"pair '$name'")
+            .orElse(fedStore.rearmGroupByKey(key).map(uid => s"group '$uid'")) match {
+            case Some(what) => println(s"[rearm] re-armed $what, next apply run is additive-only")
             case None       => println(s"[rearm] key '$key' is unknown or already used")
           }
         }
@@ -198,6 +200,11 @@ def main(args: String*): Unit =
     connect(db.xa)(selectQuarantinedPairs()).foreach { (name, reason, key) =>
       val hint = key.map(k => s"set IMMICH_SYNC_REARM=$k and restart").getOrElse(s"run --rearm=$name")
       println(s"[rearm] pair '$name' is quarantined (${reason.getOrElse("unknown reason")}). To re-arm: $hint")
+    }
+
+    fedStore.quarantinedGroups().foreach { (uid, reason, key) =>
+      val hint = key.map(k => s"set IMMICH_SYNC_REARM=$k and restart").getOrElse(s"run --rearm=$uid")
+      println(s"[rearm] group '$uid' is quarantined (${reason.getOrElse("unknown reason")}). To re-arm: $hint")
     }
 
     // Unblock an image that was blocked because someone deleted their synced copy of it.
@@ -219,9 +226,12 @@ def main(args: String*): Unit =
             case Some(checksum) if !applyWrites =>
               println(s"[unblock] dry run: would unblock the image of asset '$assetId'")
             case Some(checksum) =>
-              val affected = transact(db.xa)(unblockChecksum(checksum))
-              if (affected.isEmpty) println(s"[unblock] the image of asset '$assetId' was not blocked anywhere")
-              else println(s"[unblock] unblocked the image of asset '$assetId' for pair(s): ${affected.mkString(", ")}")
+              val pairs = transact(db.xa)(unblockChecksum(checksum))
+              val groups = fedStore.unblockChecksum(checksum)
+              val where =
+                pairs.map(name => s"pair '$name'") ++ groups.map(uid => s"group '$uid'")
+              if (where.isEmpty) println(s"[unblock] the image of asset '$assetId' was not blocked anywhere")
+              else println(s"[unblock] unblocked the image of asset '$assetId' for ${where.mkString(", ")}")
           }
         }
       }
@@ -232,7 +242,6 @@ def main(args: String*): Unit =
     // A node is started only when federation is actually in use: either a command asked
     // for it, or this database already has groups. Pure pair-sync installations never
     // open a QUIC endpoint.
-    val fedStore = DbFederationStore(db)
     val existingGroups = fedStore.listEnabledGroups()
     val federationCommand =
       cli.serve || cli.inviteAlbums.nonEmpty || cli.joinInvite.isDefined || cli.unpairNodes.nonEmpty
@@ -343,15 +352,20 @@ def main(args: String*): Unit =
           }
         }
 
-        // Audit retention: prune old runs (cascades events + leftover observations)
-        // and resolved tombstones. Baseline runs, active tombstones, uploaded_asset
-        // and deletion_log are never touched. Dry runs prune nothing.
-        if (applyWrites) {
-          val (prunedRuns, prunedTombstones) = transact(db.xa):
-            pruneAuditData(retention.auditRetentionDays)
-          if (prunedRuns > 0 || prunedTombstones > 0) {
-            println(s"[maintenance] pruned $prunedRuns old runs and $prunedTombstones resolved tombstones")
-          }
+      }
+
+      // Audit retention for both models: old runs (cascading their events and leftover
+      // observations) and resolved tombstones. Baseline runs, active tombstones,
+      // uploaded_asset and deletion_log are never touched. Dry runs prune nothing.
+      if (applyWrites) {
+        val (prunedRuns, prunedTombstones) = transact(db.xa):
+          pruneAuditData(retention.auditRetentionDays)
+        val prunedGroupRuns = fedStore.pruneAuditData(retention.auditRetentionDays)
+        if (prunedRuns + prunedGroupRuns > 0 || prunedTombstones > 0) {
+          println(
+            s"[maintenance] pruned ${prunedRuns + prunedGroupRuns} old run(s) and " +
+              s"$prunedTombstones resolved tombstone(s)"
+          )
         }
       }
 
@@ -460,10 +474,18 @@ def main(args: String*): Unit =
           println(s"[rearm] dry run: pair '$name' left untouched")
         } else {
           val (rearmedPairs, clearedTombstones) = transact(db.xa)(rearmPairByName(name))
-          if (rearmedPairs == 0) {
-            println(s"No album pair named '$name' found.")
-          } else {
+          if (rearmedPairs > 0) {
             println(s"Re-armed pair '$name': quarantine cleared, next apply run is additive-only ($clearedTombstones tombstones cleared).")
+          } else {
+            // The same flag re-arms a federation group by its uid. Blocks are deliberately
+            // kept here, unlike the pair path above: see ADR 0009.
+            fedStore.findGroupByUid(name) match {
+              case Some(group) if group.quarantinedAt.isDefined =>
+                fedStore.rearmGroupByUid(name)
+                println(s"Re-armed group '$name': quarantine cleared, next apply run is additive-only (blocks kept).")
+              case Some(_) => println(s"Group '$name' is not quarantined.")
+              case None    => println(s"No album pair or federation group named '$name' found.")
+            }
           }
         }
       }

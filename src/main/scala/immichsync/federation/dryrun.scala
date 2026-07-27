@@ -71,3 +71,14 @@ class DryRunFederationStore(underlying: FederationStore) extends FederationStore
   override def recordObservations(runId: Long, groupId: Long, observations: Seq[FedObservation]): Unit = ()
   override def clearForceAdditive(groupId: Long): Unit = ()
   override def quarantine(groupId: Long, reason: String, rearmKey: String): Unit = ()
+  override def rearmGroupByKey(key: String): Option[String] = None
+  override def rearmGroupByUid(uid: String): Boolean = false
+  override def unblockChecksum(checksum: String): Vector[String] = Vector.empty
+  override def pruneObservations(groupId: Long, keepRuns: Int): Int = 0
+  override def pruneAuditData(retentionDays: Int): Int = 0
+  override def markAbandonedRuns(): Int = 0
+
+  // Read-only, so it passes through: a preview should still be able to report what is
+  // quarantined and why.
+  override def quarantinedGroups(): Vector[(String, Option[String], Option[String])] =
+    underlying.quarantinedGroups()

@@ -78,6 +78,7 @@ class GroupSync(
     peerById: Long => SyncPeer,
     syncUserIdFor: ImmichServer => Option[String],
     transferConcurrency: Int = 2,
+    retention: RetentionConfig = RetentionConfig.Default,
 ):
   private val log = LoggerFactory.getLogger(getClass)
 
@@ -113,6 +114,7 @@ class GroupSync(
       val pulled = scala.collection.mutable.ArrayBuffer.empty[(Long, Fact)]
       members.foreach { peer =>
         try {
+          refreshAddresses(peer)
           pulled ++= pullFacts(group, peer).map(peer.id -> _)
           store.recordPeerSeen(peer.id)
           reached += 1
@@ -192,6 +194,9 @@ class GroupSync(
       )
       if (applyWrites && group.forceAdditive) store.clearForceAdditive(group.id)
       store.completeRun(runId, "success", None)
+      // Observation retention, as for pairs: only after a real run, and the baseline is
+      // protected unconditionally so it can never be pruned out from under the next diff.
+      if (applyWrites) store.pruneObservations(group.id, retention.observationKeepRuns)
 
       GroupSyncResult(group.uid, fetched.size, removalOutcome.removedIds.size, updates.size, reached, unreachable)
     } catch {
@@ -199,6 +204,25 @@ class GroupSync(
         log.error(s"[group=${group.uid}] run failed", e)
         store.completeRun(runId, "failed", Some(Option(e.getMessage).getOrElse(e.toString)))
         throw e
+    }
+
+  /** Says hello and records whatever addresses the peer reports.
+    *
+    * Without this, a node only ever learns addresses from the invite that created the
+    * peering and from peers that dial *us*, so a peer that changes IP and never initiates
+    * would slowly become unreachable with no way back short of a fresh invite. A failure
+    * here is not fatal: the fact pull that follows still tries the addresses we know.
+    */
+  private def refreshAddresses(peer: FedPeer): Unit =
+    val known = store.addressesOf(peer.id)
+    val response = transport.hello(
+      PeerTarget(peer.nodeId, peer.publicKey, known),
+      HelloRequest(Protocol.Version, identity.nodeId, transport.localAddresses()),
+    )
+    val fresh = response.addresses.filterNot(known.contains)
+    if (fresh.nonEmpty) {
+      store.rememberAddresses(peer.id, response.addresses, "hello")
+      log.debug(s"peer ${peer.nodeId.take(10)} reported ${fresh.size} new address(es)")
     }
 
   /** Pulls one peer's facts from our cursor forward, paging until it runs dry.

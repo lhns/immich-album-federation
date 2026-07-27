@@ -117,6 +117,42 @@ trait FederationStore:
   def clearForceAdditive(groupId: Long): Unit
   def quarantine(groupId: Long, reason: String, rearmKey: String): Unit
 
+  /** One-shot re-arm by key, the federation twin of db.scala's rearmByKey.
+    *
+    * Unlike pair re-arm, this deliberately leaves `blocked` facts alone. A pair's re-arm
+    * resolves every active tombstone, which also forgets its blocks; here a block is an
+    * explicit "I deleted a photo my peer contributed" published to peers, and a removal
+    * circuit breaker tripping is no reason to undo it. Use unblockChecksum for that.
+    *
+    * @return the re-armed group's uid, or None if the key is unknown or already consumed
+    */
+  def rearmGroupByKey(key: String): Option[String]
+
+  /** Re-arm by group uid, for the operator who has shell access and does not need the key.
+    * The key path exists so a quarantine can be cleared by whoever read the log line.
+    */
+  def rearmGroupByUid(uid: String): Boolean
+
+  /** Lifts a local block on one photo, so the next cycle fetches it from an owner again.
+    *
+    * The retraction has to be published, not just applied locally: peers merged our
+    * `blocked` fact, so it takes a new sequence number for them to see it change.
+    *
+    * @return the uids of the groups whose block was cleared
+    */
+  def unblockChecksum(checksum: String): Vector[String]
+
+  def quarantinedGroups(): Vector[(String, Option[String], Option[String])]
+
+  /** Keeps the newest `keepRuns` runs per group, plus the baseline unconditionally. */
+  def pruneObservations(groupId: Long, keepRuns: Int): Int
+
+  /** Drops runs older than the cutoff, except each group's baseline and anything running. */
+  def pruneAuditData(retentionDays: Int): Int
+
+  /** Crash repair: flips `running` rows left by a dead process to `aborted`. */
+  def markAbandonedRuns(): Int
+
 case class DbFederationStore(db: DbRuntime) extends FederationStore:
 
   override def loadOrCreateIdentity(): NodeIdentity =
@@ -269,6 +305,26 @@ case class DbFederationStore(db: DbRuntime) extends FederationStore:
 
   override def quarantine(groupId: Long, reason: String, rearmKey: String): Unit =
     transact(db.xa)(updateQuarantined(groupId, reason, rearmKey))
+
+  override def rearmGroupByKey(key: String): Option[String] =
+    transact(db.xa)(rearmGroupWithKey(key))
+
+  override def rearmGroupByUid(uid: String): Boolean =
+    transact(db.xa)(rearmGroupWithUid(uid))
+
+  override def unblockChecksum(checksum: String): Vector[String] =
+    transact(db.xa)(clearBlockedFact(checksum))
+
+  override def quarantinedGroups(): Vector[(String, Option[String], Option[String])] =
+    connect(db.xa)(selectQuarantinedGroups())
+
+  override def pruneObservations(groupId: Long, keepRuns: Int): Int =
+    transact(db.xa)(pruneFedObservations(groupId, keepRuns))
+
+  override def pruneAuditData(retentionDays: Int): Int =
+    transact(db.xa)(pruneFedAuditData(retentionDays))
+
+  override def markAbandonedRuns(): Int = transact(db.xa)(markAbandonedFedRuns())
 
 /** Rolls back a redemption that turned out not to be authorized. Not an error condition:
   * an invite being spent, expired or unknown is the common case for a replayed link.
@@ -561,3 +617,109 @@ private def updateQuarantined(groupId: Long, reason: String, rearmKey: String)(u
       SET quarantined_at = now(), quarantine_reason = $reason, rearm_key = $rearmKey, updated_at = now()
       WHERE id = $groupId
     """.update.run(): Unit
+
+// The key must match AND the group must still be quarantined, which is what makes a stale
+// key from an earlier incident unusable: re-arming clears the key, and a later trip mints
+// a new one.
+private def rearmGroupWithKey(key: String)(using DbCon): Option[String] =
+  sql"SELECT id, uid FROM fed_group WHERE rearm_key = $key AND quarantined_at IS NOT NULL"
+    .query[(Long, String)].run().headOption.map { (groupId, uid) =>
+      sql"""
+          UPDATE fed_group
+          SET quarantined_at = NULL,
+              quarantine_reason = NULL,
+              rearm_key = NULL,
+              force_additive = true,
+              updated_at = now()
+          WHERE id = $groupId
+        """.update.run(): Unit
+      uid
+    }
+
+private def rearmGroupWithUid(uid: String)(using DbCon): Boolean =
+  sql"""
+      UPDATE fed_group
+      SET quarantined_at = NULL,
+          quarantine_reason = NULL,
+          rearm_key = NULL,
+          force_additive = true,
+          updated_at = now()
+      WHERE uid = $uid
+    """.update.run() > 0
+
+// Clearing `blocked` is not enough on its own: peers hold our old fact, so the row needs a
+// fresh sequence number for the retraction to reach them on their next delta pull.
+private def clearBlockedFact(checksum: String)(using DbCon): Vector[String] =
+  val groups =
+    sql"""
+        SELECT g.id, g.uid
+        FROM fed_group g
+        JOIN fed_local_fact f ON f.group_id = g.id
+        WHERE f.checksum = $checksum AND f.blocked = true
+      """.query[(Long, String)].run()
+  groups.foreach { (groupId, _) =>
+    sql"UPDATE fed_group SET last_seq = last_seq + 1, updated_at = now() WHERE id = $groupId"
+      .update.run(): Unit
+    val seq = selectSeq(groupId)
+    sql"""
+        UPDATE fed_local_fact
+        SET blocked = false, seq = $seq, updated_at = now()
+        WHERE group_id = $groupId AND checksum = $checksum
+      """.update.run(): Unit
+  }
+  groups.map(_._2)
+
+private def selectQuarantinedGroups()(using DbCon): Vector[(String, Option[String], Option[String])] =
+  sql"""
+      SELECT uid, quarantine_reason, rearm_key
+      FROM fed_group
+      WHERE quarantined_at IS NOT NULL
+      ORDER BY uid
+    """.query[(String, Option[String], Option[String])].run()
+
+// Keeps the newest K runs per group AND, unconditionally, the baseline (newest successful
+// non-dry run): dry or failed runs in between must never push the baseline's observations
+// out of the retention window, or the next real run would diff against nothing.
+private def pruneFedObservations(groupId: Long, keepRuns: Int)(using DbCon): Int =
+  sql"""
+      DELETE FROM fed_observation
+      WHERE group_id = $groupId
+      AND run_id NOT IN (
+        SELECT id FROM fed_run
+        WHERE group_id = $groupId
+        ORDER BY started_at DESC
+        LIMIT $keepRuns
+      )
+      AND run_id NOT IN (
+        SELECT MAX(id) FROM fed_run
+        WHERE group_id = $groupId
+        AND status = 'success'
+        AND dry_run = false
+      )
+    """.update.run()
+
+private def pruneFedAuditData(retentionDays: Int)(using DbCon): Int =
+  if (retentionDays <= 0) 0
+  else {
+    // Cutoff bound as a plain timestamp for PostgreSQL/H2 portability.
+    val cutoff = OffsetDateTime.now().minusDays(retentionDays.toLong)
+    sql"""
+        DELETE FROM fed_run
+        WHERE started_at < $cutoff
+        AND status <> 'running'
+        AND id NOT IN (
+          SELECT MAX(id) FROM fed_run
+          WHERE status = 'success' AND dry_run = false
+          GROUP BY group_id
+        )
+      """.update.run()
+  }
+
+private def markAbandonedFedRuns()(using DbCon): Int =
+  sql"""
+      UPDATE fed_run
+      SET status = 'aborted',
+          message = 'process terminated before the run finished',
+          finished_at = now()
+      WHERE status = 'running'
+    """.update.run()

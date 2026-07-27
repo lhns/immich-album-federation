@@ -192,6 +192,114 @@ class FederationStoreSuite extends munit.FunSuite:
     }
   }
 
+  test("a quarantined group is re-armed by its one-shot key, and blocks survive") {
+    withStore { (store, instance) =>
+      val groupId = store.createGroup("group-rearm", instance.id, "album-r")
+      // A block the user meant: deleting a photo a peer contributed.
+      store.writeLocalFact(groupId, "sum-blocked", owned = false, present = false, blocked = true)
+      store.quarantine(groupId, "too many removals", "the-key")
+
+      assertEquals(store.quarantinedGroups().map(_._1), Vector("group-rearm"))
+      assertEquals(store.listEnabledGroups(), Vector.empty)
+
+      assertEquals(store.rearmGroupByKey("the-key"), Some("group-rearm"))
+      val group = store.findGroupByUid("group-rearm").get
+      assertEquals(group.quarantinedAt, None)
+      assert(group.forceAdditive, "the run after a re-arm is additive-only")
+      assertEquals(store.listEnabledGroups().map(_.uid), Vector("group-rearm"))
+      // The whole point of the decision: a safety trip does not undo a deliberate delete.
+      assert(store.findLocalFact(groupId, "sum-blocked").exists(_.blocked), "blocks are kept")
+    }
+  }
+
+  test("a re-arm key is one-shot, and an unknown key does nothing") {
+    withStore { (store, instance) =>
+      val groupId = store.createGroup("group-once-key", instance.id, "album-r2")
+      store.quarantine(groupId, "reason", "key-1")
+
+      assertEquals(store.rearmGroupByKey("key-1"), Some("group-once-key"))
+      assertEquals(store.rearmGroupByKey("key-1"), None, "the key is consumed on use")
+      assertEquals(store.rearmGroupByKey("never-issued"), None)
+
+      // A later trip mints a new key, so the old one stays useless.
+      store.quarantine(groupId, "again", "key-2")
+      assertEquals(store.rearmGroupByKey("key-1"), None)
+      assertEquals(store.rearmGroupByKey("key-2"), Some("group-once-key"))
+    }
+  }
+
+  test("re-arm by uid works without the key") {
+    withStore { (store, instance) =>
+      val groupId = store.createGroup("group-by-uid", instance.id, "album-r3")
+      store.quarantine(groupId, "reason", "some-key")
+      assert(store.rearmGroupByUid("group-by-uid"))
+      assertEquals(store.findGroupByUid("group-by-uid").get.quarantinedAt, None)
+      assert(!store.rearmGroupByUid("no-such-group"))
+    }
+  }
+
+  test("unblocking clears the fact and publishes the retraction with a new seq") {
+    withStore { (store, instance) =>
+      val groupId = store.createGroup("group-unblock", instance.id, "album-u")
+      val blockedSeq = store.writeLocalFact(groupId, "sum-x", owned = false, present = false, blocked = true)
+      store.writeLocalFact(groupId, "sum-other", owned = true, present = true, blocked = false)
+
+      assertEquals(store.unblockChecksum("sum-x"), Vector("group-unblock"))
+      val fact = store.findLocalFact(groupId, "sum-x").get
+      assert(!fact.blocked, "the block is lifted")
+      assert(fact.seq > blockedSeq, "a peer only sees the retraction if the seq advances")
+      // Which means it shows up in a delta pull taken at the old high-water mark.
+      assert(store.localFactsSince(groupId, blockedSeq, 100).exists(_.checksum == "sum-x"))
+
+      assertEquals(store.unblockChecksum("sum-x"), Vector.empty, "nothing left to unblock")
+      assertEquals(store.unblockChecksum("never-seen"), Vector.empty)
+    }
+  }
+
+  test("observation pruning keeps the newest runs and always the baseline") {
+    withStore { (store, instance) =>
+      val groupId = store.createGroup("group-prune", instance.id, "album-p")
+
+      // The baseline: the oldest run, and the one that must survive regardless of age.
+      val baseline = store.startRun(groupId, dryRun = false)
+      store.recordObservations(baseline, groupId, Seq(FedObservation("a", "sum-a", false, true)))
+      store.completeRun(baseline, "success", None)
+
+      // Then a run of dry/failed noise, each with observations.
+      val later = (1 to 4).map { n =>
+        val runId = store.startRun(groupId, dryRun = true)
+        store.recordObservations(runId, groupId, Seq(FedObservation(s"a$n", s"sum-$n", false, true)))
+        store.completeRun(runId, "success", None)
+        runId
+      }
+
+      assertEquals(store.baselineRunId(groupId), Some(baseline))
+      val pruned = store.pruneObservations(groupId, keepRuns = 2)
+      assert(pruned > 0, "something older than the window should have gone")
+      assert(store.observationsOf(baseline).nonEmpty, "the baseline's observations are protected")
+      assert(store.observationsOf(later.last).nonEmpty, "the newest run is inside the window")
+    }
+  }
+
+  test("audit pruning drops old runs but never a baseline or a running one") {
+    withStore { (store, instance) =>
+      val groupId = store.createGroup("group-audit", instance.id, "album-a")
+      val baseline = store.startRun(groupId, dryRun = false)
+      store.completeRun(baseline, "success", None)
+      val stillRunning = store.startRun(groupId, dryRun = false)
+
+      // Nothing is old enough yet, and a zero retention disables pruning entirely.
+      assertEquals(store.pruneAuditData(0), 0)
+      assertEquals(store.pruneAuditData(90), 0)
+
+      assertEquals(store.baselineRunId(groupId), Some(baseline))
+      assertEquals(store.markAbandonedRuns(), 1, "the run left behind is marked aborted")
+      assertEquals(store.baselineRunId(groupId), Some(baseline), "which does not disturb the baseline")
+      assertEquals(store.markAbandonedRuns(), 0, "and is idempotent")
+      assert(stillRunning > 0)
+    }
+  }
+
   test("groups can be listed, made additive-free, and quarantined out of the listing") {
     withStore { (store, instance) =>
       val groupId = store.createGroup("group-9", instance.id, "album-9")
