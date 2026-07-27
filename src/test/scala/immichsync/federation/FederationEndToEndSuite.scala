@@ -160,6 +160,18 @@ class FederationEndToEndSuite extends munit.FunSuite:
     )
     node.start()
 
+    /** The same executor a previewing process gets: read-only facades around both sides. */
+    val dryRunSync: GroupSync = new GroupSync(
+      DryRunFederationStore(store),
+      db,
+      DryRunImmichApi(immich),
+      transport,
+      identity,
+      serverFor,
+      peerById,
+      _ => Some("user-sync"),
+    )
+
     def group: FedGroup = store.listEnabledGroups().head
 
     /** Runs a cycle, twice if asked, since the first run of a group is additive only. */
@@ -331,6 +343,46 @@ class FederationEndToEndSuite extends munit.FunSuite:
 
       assertEquals(result.peersReached, 0, "a disabled peer is not contacted")
       assertEquals(bob.immich.albumContents(bob.albumId), before, "unpairing deletes nothing")
+    }
+  }
+
+  test("a dry run fetches nothing, writes nothing, and publishes no facts") {
+    withPairedNodes { (alice, bob) =>
+      alice.immich.addNative(alice.albumId, "beach.jpg", "beach-bytes")
+      alice.cycle()
+
+      // Bob previews. The facades must make this inert in both directions: nothing lands in
+      // his album, and no fact of his becomes visible to Alice.
+      val preview = bob.dryRunSync.syncGroup(bob.group, applyWrites = false)
+
+      assertEquals(bob.immich.albumContents(bob.albumId), Seq.empty, "a preview must not upload")
+      assertEquals(bob.store.allLocalFacts(bob.group.id), Vector.empty, "a preview must not publish facts")
+      assertEquals(bob.store.baselineRunId(bob.group.id), None, "a preview never becomes a baseline")
+      // It still reports what it *would* have done, which is the point of a preview: the
+      // photo is counted as fetched even though the facade dropped the write.
+      assertEquals(preview.fetched, 1)
+      assertEquals(preview.peersReached, 1)
+
+      // And the real run afterwards still works, having been told nothing by the preview.
+      bob.cycle()
+      assertEquals(bob.immich.checksumsIn(bob.albumId), alice.immich.checksumsIn(alice.albumId))
+    }
+  }
+
+  test("a dry run of a removal removes nothing") {
+    withPairedNodes { (alice, bob) =>
+      val assetId = alice.immich.addNative(alice.albumId, "beach.jpg", "beach-bytes")
+      alice.cycle(); bob.cycle(); bob.cycle() // converged, past the additive-only first run
+
+      alice.immich.userRemove(alice.albumId, assetId)
+      alice.cycle()
+      val before = bob.immich.albumContents(bob.albumId)
+
+      bob.dryRunSync.syncGroup(bob.group, applyWrites = false)
+      assertEquals(bob.immich.albumContents(bob.albumId), before, "a preview must not remove")
+
+      bob.cycle()
+      assertEquals(bob.immich.albumContents(bob.albumId), Seq.empty, "the real run does remove it")
     }
   }
 

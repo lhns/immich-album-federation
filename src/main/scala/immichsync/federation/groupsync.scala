@@ -110,9 +110,10 @@ class GroupSync(
       val members = store.membersOf(group.id)
       var reached = 0
       var unreachable = 0
+      val pulled = scala.collection.mutable.ArrayBuffer.empty[(Long, Fact)]
       members.foreach { peer =>
         try {
-          pullFacts(group, peer)
+          pulled ++= pullFacts(group, peer).map(peer.id -> _)
           store.recordPeerSeen(peer.id)
           reached += 1
         } catch {
@@ -125,7 +126,17 @@ class GroupSync(
       }
 
       // -- 4. decide and act -------------------------------------------------------------
-      val merged = Facts.merge(store.allLocalFacts(group.id).map(f => f.checksum -> f).toMap, store.peerFacts(group.id))
+      // The merge uses what was just derived and just pulled, overlaid on what was stored,
+      // rather than reading back what step 2 and 3 wrote. That keeps a dry run - whose
+      // writes are dropped by the facade - as accurate as a real one.
+      val localFacts =
+        known ++ updates.map(update =>
+          update.checksum -> Fact(update.checksum, update.owned, update.present, update.blocked, seq = 0)
+        )
+      val peerFacts =
+        (store.peerFacts(group.id).map { case (peerId, fact) => (peerId, fact.checksum) -> (peerId, fact) }.toMap
+          ++ pulled.map { case (peerId, fact) => (peerId, fact.checksum) -> (peerId, fact) }.toMap).values.toSeq
+      val merged = Facts.merge(localFacts, peerFacts)
       val syncedHere = current.filter(_.synced).map(_.checksum).toSet
       val plan = Facts.plan(merged, syncedHere)
 
@@ -190,15 +201,21 @@ class GroupSync(
         throw e
     }
 
-  /** Pulls one peer's facts from our cursor forward, paging until it runs dry. */
-  private def pullFacts(group: FedGroup, peer: FedPeer): Unit =
+  /** Pulls one peer's facts from our cursor forward, paging until it runs dry.
+    *
+    * @return everything received this cycle, so the caller can merge it directly
+    */
+  private def pullFacts(group: FedGroup, peer: FedPeer): Seq[Fact] =
     val target = PeerTarget(peer.nodeId, peer.publicKey, store.addressesOf(peer.id))
     var cursor = store.cursorFor(group.id, peer.id)
     var more = true
+    val received = scala.collection.mutable.ArrayBuffer.empty[Fact]
     while (more) {
       val response = transport.facts(target, FactsRequest(group.uid, cursor))
       if (response.facts.nonEmpty) {
-        store.writePeerFacts(group.id, peer.id, response.facts.map(Fact.fromWire))
+        val facts = response.facts.map(Fact.fromWire)
+        received ++= facts
+        store.writePeerFacts(group.id, peer.id, facts)
         cursor = response.facts.map(_.seq).max
         store.setCursor(group.id, peer.id, cursor)
       } else {
@@ -207,6 +224,7 @@ class GroupSync(
       }
       more = !response.complete && response.facts.nonEmpty
     }
+    received.toSeq
 
   /** Fetches each desired-but-missing photo from a peer that holds it, and files it in the
     * album. Preference goes to an owner: they have the original rather than a copy of one.

@@ -255,13 +255,17 @@ def main(args: String*): Unit =
         def serverFor(peer: SyncPeer) = ImmichServer(peer.baseUrl, resolveApiKey(peer))
 
         val node = new FederationNode(identity, fedStore, transport, api, serverFor, instanceFor)
+        // Dry run is structural (ADR 0008): the cycle gets read-only facades, so it cannot
+        // upload, remove, or - importantly - publish facts that would make peers act.
+        val cycleApi = if (applyWrites) api else DryRunImmichApi(api)
+        val cycleStore: FederationStore = if (applyWrites) fedStore else DryRunFederationStore(fedStore)
         node.start()
         println(s"[federation] node ${identity.nodeId}")
         println(s"[federation] reachable at ${transport.localAddresses().mkString(", ")}")
         val groupSync = new GroupSync(
-          fedStore,
+          cycleStore,
           db,
-          api,
+          cycleApi,
           transport,
           identity,
           serverFor,
@@ -398,6 +402,8 @@ def main(args: String*): Unit =
       federation.foreach { (node, _, _) =>
         // Mint an invite for an album, creating its group on first use.
         cli.inviteAlbums.foreach { albumId =>
+          if (!applyWrites)
+            throw new RuntimeException("--invite writes state; run it without --dry-run / DRY_RUN")
           val instance = cli.instanceName match {
             case Some(name) =>
               connect(db.xa)(loadAllPeers()).find(_.name.equalsIgnoreCase(name))
@@ -426,6 +432,8 @@ def main(args: String*): Unit =
 
         // Redeem someone else's invite.
         cli.joinInvite.foreach { invite =>
+          if (!applyWrites)
+            throw new RuntimeException("--join pairs with another node; run it without --dry-run / DRY_RUN")
           val albumId = cli.joinAlbum.getOrElse(
             throw new RuntimeException("--join needs --album=<albumId>: the local album that joins the group")
           )
