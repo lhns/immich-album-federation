@@ -78,7 +78,7 @@ object Dispatch:
   * but every call still goes through real frame encoding and the shared dispatcher, so the
   * codec and authorization paths are exercised exactly as they are in production.
   */
-class InMemoryTransport(val nodeId: String, network: InMemoryNetwork, addresses: Seq[String] = Seq("mem://local"))
+class InMemoryTransport(val nodeId: String, val network: InMemoryNetwork, addresses: Seq[String] = Seq("mem://local"))
     extends FederationTransport:
   @volatile private var handler: Option[FederationHandler] = None
 

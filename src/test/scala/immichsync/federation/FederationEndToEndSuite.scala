@@ -1,0 +1,357 @@
+package immichsync.federation
+
+// Two complete nodes, in one process, converging over the in-memory transport.
+//
+// Each node has its own database, its own identity, and its own stand-in Immich with its
+// own library, so nothing is shared except what actually crosses the wire. The walk
+// follows the lifecycle a user would: pair, share a photo, converge, then exercise the
+// deletion rules that ADR 0007 defines and FactsSuite pins in the abstract.
+
+import com.augustnagro.magnum.*
+import immichsync.*
+
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.concurrent.atomic.AtomicLong
+import scala.collection.mutable
+
+/** A stand-in Immich instance that actually keeps state: uploads land in a library, album
+  * membership changes, and bytes come back out. The scripted FakeImmichApi in SyncSuite
+  * suits planner tests; converging two nodes needs something that behaves like a server.
+  */
+final class StatefulImmich extends ImmichApi:
+  private val library = mutable.Map.empty[String, AssetResponseDto] // assetId -> asset
+  private val bytes = mutable.Map.empty[String, Array[Byte]]
+  private val albums = mutable.Map.empty[String, mutable.LinkedHashSet[String]] // albumId -> assetIds
+  private val ids = new AtomicLong(0)
+  var ownerId: String = "user-native"
+
+  private def checksumOf(data: Array[Byte]): String =
+    Base64.getEncoder.encodeToString(MessageDigest.getInstance("SHA-1").digest(data))
+
+  /** Puts a photo in the library and an album as if a real user had added it. */
+  def addNative(albumId: String, name: String, content: String): String = synchronized {
+    val data = content.getBytes("UTF-8")
+    val id = s"asset-${ids.incrementAndGet()}"
+    library(id) = AssetResponseDto(
+      checksum = checksumOf(data),
+      id = id,
+      fileCreatedAt = "2026-01-01T00:00:00.000Z",
+      fileModifiedAt = "2026-01-01T00:00:00.000Z",
+      originalFileName = name,
+      ownerId = ownerId,
+    )
+    bytes(id) = data
+    albums.getOrElseUpdate(albumId, mutable.LinkedHashSet.empty) += id
+    id
+  }
+
+  /** Removes an asset from an album, as a user deleting it from the shared album would. */
+  def userRemove(albumId: String, assetId: String): Unit = synchronized {
+    albums.get(albumId).foreach(_ -= assetId)
+  }
+
+  def albumContents(albumId: String): Seq[String] = synchronized {
+    albums.getOrElse(albumId, mutable.LinkedHashSet.empty).toSeq
+  }
+
+  def checksumsIn(albumId: String): Set[String] = synchronized {
+    albums.getOrElse(albumId, mutable.LinkedHashSet.empty).flatMap(library.get).map(_.checksum).toSet
+  }
+
+  override def serverVersion(server: ImmichServer): String = "v3.0.0-test"
+  override def currentUserId(server: ImmichServer): Option[String] = Some("user-sync")
+  override def listAlbums(server: ImmichServer): Seq[AlbumSummary] = Nil
+  override def updateAlbumDescription(album: Album, description: String): Unit = ()
+
+  override def albumGetAssets(album: Album): Seq[AssetResponseDto] = synchronized {
+    albums.getOrElse(album.id, mutable.LinkedHashSet.empty).toSeq.flatMap(library.get)
+  }
+
+  override def assetInfo(server: ImmichServer, assetId: String): AssetResponseDto =
+    synchronized(library.getOrElse(assetId, throw new NoSuchElementException(assetId)))
+
+  override def assetBulkCheck(server: ImmichServer, assets: Seq[AssetResponseDto]): Seq[BulkCheckResp] =
+    synchronized {
+      assets.map { asset =>
+        val existing = library.values.find(_.checksum == asset.checksum)
+        BulkCheckResp(asset, existing.map(_.id), existing.exists(_.isTrashed))
+      }
+    }
+
+  override def untrash(server: ImmichServer, assetIds: Seq[String]): Unit = synchronized {
+    assetIds.foreach(id => library.get(id).foreach(asset => library(id) = asset.copy(isTrashed = false)))
+  }
+
+  override def albumAddAssets(album: Album, assetIds: Seq[String]): Unit = synchronized {
+    albums.getOrElseUpdate(album.id, mutable.LinkedHashSet.empty) ++= assetIds
+  }
+
+  override def albumRemoveAssets(album: Album, assetIds: Seq[String]): AlbumRemoveResult = synchronized {
+    val present = albums.getOrElseUpdate(album.id, mutable.LinkedHashSet.empty)
+    val (removed, missing) = assetIds.partition(present.contains)
+    present --= removed
+    AlbumRemoveResult(removed = removed, missing = missing, skipped = Nil)
+  }
+
+  override def albumsContainingAsset(server: ImmichServer, assetId: String): Seq[String] = synchronized {
+    albums.collect { case (albumId, contents) if contents.contains(assetId) => albumId }.toSeq
+  }
+
+  override def trashAssets(server: ImmichServer, assetIds: Seq[String]): Unit = synchronized {
+    assetIds.foreach(id => library.get(id).foreach(asset => library(id) = asset.copy(isTrashed = true)))
+  }
+
+  override def assetGet(server: ImmichServer, assetId: String): Array[Byte] =
+    synchronized(bytes.getOrElse(assetId, throw new NoSuchElementException(assetId)))
+
+  override def assetUpload(server: ImmichServer, uploadRequest: AssetUploadRequest): UploadResult =
+    synchronized {
+      val checksum = uploadRequest.checksum.getOrElse(checksumOf(uploadRequest.assetData))
+      library.values.find(_.checksum == checksum) match {
+        case Some(existing) => UploadResult(existing.id, "duplicate") // Immich dedups by checksum
+        case None =>
+          val id = s"asset-${ids.incrementAndGet()}"
+          library(id) = AssetResponseDto(
+            checksum = checksum,
+            id = id,
+            fileCreatedAt = uploadRequest.fileCreatedAt,
+            fileModifiedAt = uploadRequest.fileModifiedAt,
+            originalFileName = uploadRequest.filename,
+            ownerId = "user-sync",
+          )
+          bytes(id) = uploadRequest.assetData
+          UploadResult(id, "created")
+      }
+    }
+
+class FederationEndToEndSuite extends munit.FunSuite:
+  private val dbCounter = new AtomicLong(0)
+
+  private class Node(name: String, network: InMemoryNetwork, counter: AtomicLong):
+    val albumId = s"album-$name"
+    val immich = new StatefulImmich
+    val db: DbRuntime = createDbRuntime(
+      url = s"jdbc:h2:mem:e2e$name${counter.incrementAndGet()};MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1",
+      user = "sa",
+      password = "",
+    )
+    runMigrations(db)
+    transact(db.xa)(upsertPeer(PeerConfig(name, s"http://$name.local", "key")))
+    val instance: SyncPeer = connect(db.xa)(loadEnabledPeers()).head
+    val store: FederationStore = DbFederationStore(db)
+    val identity: NodeIdentity = store.loadOrCreateIdentity()
+    val transport: InMemoryTransport = new InMemoryTransport(identity.nodeId, network)
+
+    private def serverFor(peer: SyncPeer): ImmichServer = ImmichServer(peer.baseUrl, "key")
+    private def peerById(id: Long): SyncPeer = instance
+
+    val node: FederationNode =
+      new FederationNode(identity, store, transport, immich, serverFor, peerById)
+    val sync: GroupSync = new GroupSync(
+      store,
+      db,
+      immich,
+      transport,
+      identity,
+      serverFor,
+      peerById,
+      _ => Some("user-sync"), // uploads land in the sync user, natives do not
+    )
+    node.start()
+
+    def group: FedGroup = store.listEnabledGroups().head
+
+    /** Runs a cycle, twice if asked, since the first run of a group is additive only. */
+    def cycle(times: Int = 1): GroupSyncResult =
+      var last: GroupSyncResult = null
+      (1 to times).foreach(_ => last = sync.syncGroup(group, applyWrites = true))
+      last
+
+    def close(): Unit =
+      transport.close()
+      db.dataSource.close()
+
+  private def withPairedNodes[A](f: (Node, Node) => A): A =
+    val network = new InMemoryNetwork
+    val alice = new Node("alice", network, dbCounter)
+    val bob = new Node("bob", network, dbCounter)
+    try {
+      // Alice creates the group and invites; Bob joins with his own album.
+      val uid = Pairing.groupUid()
+      alice.store.createGroup(uid, alice.instance.id, alice.albumId)
+      val invite = alice.node.pairing.mintInvite(alice.store.findGroupByUid(uid).get)
+      bob.node.pairing.redeem(invite, bob.instance.id, bob.albumId)
+      f(alice, bob)
+    } finally {
+      bob.close()
+      alice.close()
+    }
+
+  test("a photo reaches the peer, with bytes verified and provenance recorded") {
+    withPairedNodes { (alice, bob) =>
+      alice.immich.addNative(alice.albumId, "beach.jpg", "beach-bytes")
+
+      alice.cycle()
+      bob.cycle()
+
+      assertEquals(bob.immich.checksumsIn(bob.albumId), alice.immich.checksumsIn(alice.albumId))
+      assertEquals(bob.immich.albumContents(bob.albumId).size, 1)
+
+      // The copy is marked as ours, which is what later makes it removable.
+      val provenance = connect(bob.db.xa) {
+        sql"SELECT COUNT(*) FROM uploaded_asset WHERE peer_id = ${bob.instance.id}".query[Long].run().head
+      }
+      assertEquals(provenance, 1L)
+    }
+  }
+
+  test("a second cycle changes nothing") {
+    withPairedNodes { (alice, bob) =>
+      alice.immich.addNative(alice.albumId, "beach.jpg", "beach-bytes")
+      alice.cycle(); bob.cycle()
+      val before = bob.immich.albumContents(bob.albumId)
+
+      alice.cycle(); bob.cycle()
+
+      assertEquals(bob.immich.albumContents(bob.albumId), before, "converged state must not churn")
+      assertEquals(bob.cycle().fetched, 0)
+    }
+  }
+
+  test("photos flow both ways") {
+    withPairedNodes { (alice, bob) =>
+      alice.immich.addNative(alice.albumId, "beach.jpg", "beach-bytes")
+      bob.immich.addNative(bob.albumId, "hill.jpg", "hill-bytes")
+
+      alice.cycle(); bob.cycle(); alice.cycle()
+
+      assertEquals(alice.immich.checksumsIn(alice.albumId).size, 2)
+      assertEquals(bob.immich.checksumsIn(bob.albumId).size, 2)
+    }
+  }
+
+  test("the owner deleting their photo removes the peer's synced copy") {
+    withPairedNodes { (alice, bob) =>
+      val assetId = alice.immich.addNative(alice.albumId, "beach.jpg", "beach-bytes")
+      alice.cycle(); bob.cycle()
+      assertEquals(bob.immich.albumContents(bob.albumId).size, 1)
+
+      // Alice, the only owner, deletes it.
+      alice.immich.userRemove(alice.albumId, assetId)
+      alice.cycle()
+      // Bob's first run was additive only, so the removal lands on the following cycle.
+      bob.cycle(times = 2)
+
+      assertEquals(bob.immich.albumContents(bob.albumId), Seq.empty, "no owner left, so the copy goes")
+      val logged = connect(bob.db.xa) {
+        sql"SELECT COUNT(*) FROM deletion_log WHERE peer_id = ${bob.instance.id}".query[Long].run().head
+      }
+      assert(logged > 0, "every removal this tool performs is recorded")
+    }
+  }
+
+  test("deleting a peer's photo blocks it locally and deletes nothing at the owner") {
+    withPairedNodes { (alice, bob) =>
+      alice.immich.addNative(alice.albumId, "beach.jpg", "beach-bytes")
+      alice.cycle(); bob.cycle()
+      val syncedCopy = bob.immich.albumContents(bob.albumId).head
+
+      // Bob deletes someone else's contribution.
+      bob.immich.userRemove(bob.albumId, syncedCopy)
+      bob.cycle(times = 2)
+      alice.cycle(times = 2)
+
+      assertEquals(alice.immich.albumContents(alice.albumId).size, 1, "the owner keeps their photo")
+      assertEquals(bob.immich.albumContents(bob.albumId), Seq.empty, "and it stays gone for Bob")
+
+      // It must not come back on later cycles either: that is what blocked means.
+      bob.cycle(times = 2)
+      assertEquals(bob.immich.albumContents(bob.albumId), Seq.empty, "a blocked photo is not re-fetched")
+    }
+  }
+
+  test("re-adding a blocked photo unblocks it") {
+    withPairedNodes { (alice, bob) =>
+      alice.immich.addNative(alice.albumId, "beach.jpg", "beach-bytes")
+      alice.cycle(); bob.cycle()
+      bob.immich.userRemove(bob.albumId, bob.immich.albumContents(bob.albumId).head)
+      bob.cycle(times = 2)
+      assertEquals(bob.immich.albumContents(bob.albumId), Seq.empty)
+
+      // Bob changes his mind and adds the same photo himself.
+      bob.immich.addNative(bob.albumId, "beach.jpg", "beach-bytes")
+      bob.cycle()
+
+      assertEquals(bob.immich.checksumsIn(bob.albumId), alice.immich.checksumsIn(alice.albumId))
+      val fact = bob.store.findLocalFact(bob.group.id, alice.immich.checksumsIn(alice.albumId).head).get
+      assert(!fact.blocked, "re-adding clears the block")
+      assert(fact.owned, "and makes Bob an owner")
+    }
+  }
+
+  test("a co-owned photo survives one owner deleting it") {
+    withPairedNodes { (alice, bob) =>
+      // Both contributed the same photo natively, so both own it.
+      val aliceAsset = alice.immich.addNative(alice.albumId, "beach.jpg", "beach-bytes")
+      bob.immich.addNative(bob.albumId, "beach.jpg", "beach-bytes")
+      alice.cycle(); bob.cycle(); alice.cycle()
+
+      alice.immich.userRemove(alice.albumId, aliceAsset)
+      alice.cycle(times = 2); bob.cycle(times = 2)
+
+      assertEquals(bob.immich.albumContents(bob.albumId).size, 1, "Bob still owns it, so nothing is removed")
+    }
+  }
+
+  test("an unreachable peer leaves state untouched and the run still succeeds") {
+    withPairedNodes { (alice, bob) =>
+      alice.immich.addNative(alice.albumId, "beach.jpg", "beach-bytes")
+      alice.cycle(); bob.cycle()
+      val before = bob.immich.albumContents(bob.albumId)
+
+      alice.transport.close() // Alice goes away mid-cycle
+      val result = bob.cycle()
+
+      assertEquals(result.peersUnreachable, 1)
+      assertEquals(bob.immich.albumContents(bob.albumId), before, "a peer being down must change nothing")
+    }
+  }
+
+  test("unpairing stops exchange without deleting anything") {
+    withPairedNodes { (alice, bob) =>
+      alice.immich.addNative(alice.albumId, "beach.jpg", "beach-bytes")
+      alice.cycle(); bob.cycle()
+      val before = bob.immich.albumContents(bob.albumId)
+
+      bob.store.setPeerEnabled(alice.identity.nodeId, false)
+      alice.immich.addNative(alice.albumId, "hill.jpg", "hill-bytes")
+      alice.cycle()
+      val result = bob.cycle(times = 2)
+
+      assertEquals(result.peersReached, 0, "a disabled peer is not contacted")
+      assertEquals(bob.immich.albumContents(bob.albumId), before, "unpairing deletes nothing")
+    }
+  }
+
+  test("a non-member cannot read facts or blobs") {
+    withPairedNodes { (alice, bob) =>
+      alice.immich.addNative(alice.albumId, "beach.jpg", "beach-bytes")
+      alice.cycle()
+
+      val network = new InMemoryNetwork
+      val stranger = new Node("stranger", network, dbCounter)
+      try {
+        // Reach Alice from a node she never paired with.
+        val strangerOnAliceNet = new InMemoryTransport(stranger.identity.nodeId, alice.transport.network)
+        val target = PeerTarget(alice.identity.nodeId, alice.identity.publicKeyBase64, Nil)
+        val uid = alice.group.uid
+
+        val factsFailure = intercept[ProtocolException](strangerOnAliceNet.facts(target, FactsRequest(uid, 0)))
+        assertEquals(factsFailure.code, Protocol.ErrorCode.Unauthorized)
+        val blobFailure = intercept[ProtocolException](strangerOnAliceNet.blob(target, BlobRequest(uid, "any")))
+        assertEquals(blobFailure.code, Protocol.ErrorCode.Unauthorized)
+        strangerOnAliceNet.close()
+      } finally stranger.close()
+    }
+  }
