@@ -16,11 +16,56 @@ case class RemovalOutcome(
   skippedChecksums: Set[String], // could not be removed (no permission)
 )
 
+/** What the write path needs from whoever it is working for.
+  *
+  * Album pairs and federation groups both upload, add, remove and trash the same way, but
+  * they journal to different places: a pair scopes provenance and deletions by pair_id,
+  * while a group has no pair to point at. Rather than duplicate the destructive code -
+  * the last place where two near-copies should be allowed to drift - the differences are
+  * gathered here.
+  */
+trait WriteJournal:
+  /** Log prefix, e.g. "pair=holidays" or "group=abc123". */
+  def label: String
+  def trashOrphanedAssets: Boolean
+  def recordUpload(runId: Long, peerId: Long, assetId: String, checksum: String): Unit
+  def recordDeletion(runId: Long, peerId: Long, albumId: String, assetId: String, checksum: String, action: String): Unit
+  def recordEvent(runId: Long, eventType: String, direction: String, assetCount: Int, payloadText: String): Unit
+  def uploadedByTool(peerId: Long, assetIds: Seq[String]): Set[String]
+
+case class PairJournal(repo: SyncRepository, pair: AlbumPair) extends WriteJournal:
+  override def label: String = s"pair=${pair.name}"
+  override def trashOrphanedAssets: Boolean = pair.trashOrphanedAssets
+
+  override def recordUpload(runId: Long, peerId: Long, assetId: String, checksum: String): Unit =
+    repo.recordUploadedAsset(runId, pair.id, peerId, assetId, checksum)
+
+  override def recordDeletion(
+      runId: Long,
+      peerId: Long,
+      albumId: String,
+      assetId: String,
+      checksum: String,
+      action: String,
+  ): Unit =
+    repo.recordDeletion(runId, pair.id, peerId, albumId, assetId, checksum, action)
+
+  override def recordEvent(
+      runId: Long,
+      eventType: String,
+      direction: String,
+      assetCount: Int,
+      payloadText: String,
+  ): Unit =
+    repo.recordSyncEvent(runId, pair.id, eventType, direction, assetCount, payloadText)
+
+  override def uploadedByTool(peerId: Long, assetIds: Seq[String]): Set[String] =
+    repo.uploadedByTool(peerId, assetIds)
+
 def applyAdds(
-    repo: SyncRepository,
+    journal: WriteJournal,
     api: ImmichApi,
     runId: Long,
-    pair: AlbumPair,
     direction: String,
     sourceServer: ImmichServer,
     targetServer: ImmichServer,
@@ -37,7 +82,7 @@ def applyAdds(
     val toUntrash = existingResults.filter(_.isTrashed).flatMap(_.assetId)
 
     println(
-      s"[pair=${pair.name}] $direction: ${nonExistingResults.size} to upload, " +
+      s"[${journal.label}] $direction: ${nonExistingResults.size} to upload, " +
         s"${existingResults.size - toUntrash.size} already present, ${toUntrash.size} to restore from trash"
     )
 
@@ -61,11 +106,11 @@ def applyAdds(
       // Provenance is recorded immediately (not in the final transaction) so a crash
       // later in the run can never lose track of an asset this tool created.
       if (result.created) {
-        repo.recordUploadedAsset(runId, pair.id, targetPeerId, result.id, dto.checksum)
+        journal.recordUpload(runId, targetPeerId, result.id, dto.checksum)
       }
       (result, bytes.length.toLong)
 
-    val progress = new TransferProgress(s"[pair=${pair.name}] $direction:", nonExistingResults.size)
+    val progress = new TransferProgress(s"[${journal.label}] $direction:", nonExistingResults.size)
     val uploaded =
       parMap(nonExistingResults, transferConcurrency) { dto =>
         // Live photos: transfer the motion video first, then link the still to it.
@@ -93,9 +138,8 @@ def applyAdds(
       "added_to_album" -> addToAlbum.size,
       "apply_writes" -> applyWrites,
     ).render()
-    repo.recordSyncEvent(
+    journal.recordEvent(
       runId = runId,
-      pairId = pair.id,
       eventType = "direction_sync",
       direction = direction,
       assetCount = candidates.size,
@@ -110,10 +154,9 @@ def applyAdds(
   * stay active, see the caller).
   */
 def applyRemovals(
-    repo: SyncRepository,
+    journal: WriteJournal,
     api: ImmichApi,
     runId: Long,
-    pair: AlbumPair,
     direction: String,
     targetServer: ImmichServer,
     targetAlbum: Album,
@@ -123,7 +166,7 @@ def applyRemovals(
 ): RemovalOutcome =
   if (removals.isEmpty) RemovalOutcome(Set.empty, Set.empty)
   else {
-    println(s"[pair=${pair.name}] $direction: ${removals.size} removal(s) to apply")
+    println(s"[${journal.label}] $direction: ${removals.size} removal(s) to apply")
     val byId = removals.map(a => a.id -> a).toMap
     val result = api.albumRemoveAssets(targetAlbum, removals.map(_.id))
 
@@ -131,17 +174,16 @@ def applyRemovals(
     // effectively removed but were not our doing.
     val removedAssets = result.removed.flatMap(byId.get)
     removedAssets.foreach { asset =>
-      repo.recordDeletion(runId, pair.id, targetPeerId, targetAlbum.id, asset.id, asset.checksum, "album_remove")
+      journal.recordDeletion(runId, targetPeerId, targetAlbum.id, asset.id, asset.checksum, "album_remove")
     }
 
     val skippedChecksums = result.skipped.flatMap((id, _) => byId.get(id)).map(_.checksum).toSet
     if (result.skipped.nonEmpty) {
       result.skipped.foreach { (id, error) =>
-        System.err.println(s"[pair=${pair.name}] cannot remove asset $id from ${targetAlbum.id}: $error (owner-native asset?)")
+        System.err.println(s"[${journal.label}] cannot remove asset $id from ${targetAlbum.id}: $error (owner-native asset?)")
       }
-      repo.recordSyncEvent(
+      journal.recordEvent(
         runId = runId,
-        pairId = pair.id,
         eventType = "removal_skipped",
         direction = direction,
         assetCount = result.skipped.size,
@@ -152,18 +194,18 @@ def applyRemovals(
     }
 
     var trashedCount = 0
-    if (pair.trashOrphanedAssets) {
+    if (journal.trashOrphanedAssets) {
       // Trash-eligible only when: this tool created the asset (uploaded_asset provenance),
       // the user has not marked it (favorite/archive), no album still references it, and
       // the membership removal above actually succeeded.
       val unmarked = removedAssets.filterNot(a => a.isFavorite || a.isArchived)
-      val ours = repo.uploadedByTool(targetPeerId, unmarked.map(_.id))
+      val ours = journal.uploadedByTool(targetPeerId, unmarked.map(_.id))
       val stillsToTrash = unmarked.filter(a => ours.contains(a.id) && api.albumsContainingAsset(targetServer, a.id).isEmpty)
 
       // Live photos: reclaim the motion video alongside its still — it is never album-
       // linked, so it would otherwise leak in the sync user's library forever.
       val videoIds = stillsToTrash.flatMap(_.livePhotoVideoId).distinct
-      val ourVideos = repo.uploadedByTool(targetPeerId, videoIds)
+      val ourVideos = journal.uploadedByTool(targetPeerId, videoIds)
       val videosToTrash = videoIds.filter(ourVideos.contains).flatMap { videoId =>
         try {
           val video = api.assetInfo(targetServer, videoId)
@@ -177,7 +219,7 @@ def applyRemovals(
       if (toTrash.nonEmpty) {
         api.trashAssets(targetServer, toTrash.map(_.id))
         toTrash.foreach { asset =>
-          repo.recordDeletion(runId, pair.id, targetPeerId, targetAlbum.id, asset.id, asset.checksum, "trash")
+          journal.recordDeletion(runId, targetPeerId, targetAlbum.id, asset.id, asset.checksum, "trash")
         }
         trashedCount = toTrash.size
       }
@@ -190,9 +232,8 @@ def applyRemovals(
       "trashed" -> trashedCount,
       "apply_writes" -> applyWrites,
     ).render()
-    repo.recordSyncEvent(
+    journal.recordEvent(
       runId = runId,
-      pairId = pair.id,
       eventType = "removal_propagated",
       direction = direction,
       assetCount = removals.size,
@@ -361,8 +402,9 @@ private def syncPairGuarded(
           )
         }
 
+        val journal = PairJournal(repo, pair)
         val addedToRight = applyAdds(
-          repo, api, runId, pair,
+          journal, api, runId,
           direction = "left_to_right",
           sourceServer = leftServer, targetServer = rightServer,
           targetAlbum = rightAlbum, targetPeerId = rightPeer.id,
@@ -371,7 +413,7 @@ private def syncPairGuarded(
           transferConcurrency = transferConcurrency,
         )
         val addedToLeft = applyAdds(
-          repo, api, runId, pair,
+          journal, api, runId,
           direction = "right_to_left",
           sourceServer = rightServer, targetServer = leftServer,
           targetAlbum = leftAlbum, targetPeerId = leftPeer.id,
@@ -381,14 +423,14 @@ private def syncPairGuarded(
         )
 
         val removedOnRight = applyRemovals(
-          repo, api, runId, pair,
+          journal, api, runId,
           direction = "left_to_right",
           targetServer = rightServer, targetAlbum = rightAlbum, targetPeerId = rightPeer.id,
           removals = plan.removeFromRight,
           applyWrites = applyWrites,
         )
         val removedOnLeft = applyRemovals(
-          repo, api, runId, pair,
+          journal, api, runId,
           direction = "right_to_left",
           targetServer = leftServer, targetAlbum = leftAlbum, targetPeerId = leftPeer.id,
           removals = plan.removeFromLeft,
