@@ -239,16 +239,18 @@ def main(args: String*): Unit =
     unblockAssets(cli.unblockAssetIds ++ sys.env.get("IMMICH_SYNC_UNBLOCK").map(parseCsvSet).getOrElse(Set.empty).toSeq.sorted)
 
     // -- Federation -----------------------------------------------------------------
-    // A node is started only when federation is actually in use: either a command asked
-    // for it, or this database already has groups. Pure pair-sync installations never
-    // open a QUIC endpoint.
-    val existingGroups = fedStore.listEnabledGroups()
+    // The node is started on demand, not up front. A command may ask for it, this database
+    // may already have groups, or - the case that makes the in-band invite flow work at all
+    // - discovery may find an album carrying a federation directive on a node that has
+    // never federated before. A pure pair-sync installation never forces this, and so never
+    // opens a QUIC endpoint.
     val federationCommand =
       cli.serve || cli.inviteAlbums.nonEmpty || cli.joinInvite.isDefined || cli.unpairNodes.nonEmpty
-    val federationActive = federationCommand || existingGroups.nonEmpty
+    var federationStarted = false
 
-    val federation: Option[(FederationNode, GroupSync, FederationTransport)] =
-      if (!federationActive || cli.listPeers && !federationCommand) None
+    lazy val federation: Option[(FederationNode, GroupSync, FederationTransport)] =
+      federationStarted = true
+      if (cli.listPeers && !federationCommand) None
       else {
         val identity = fedStore.loadOrCreateIdentity()
         val relayPolicy = envOrDefault("IMMICH_FED_RELAYS", "disabled").trim.toLowerCase match {
@@ -287,7 +289,22 @@ def main(args: String*): Unit =
 
 
     def syncCycle(): Unit =
-      runAnnotationDiscovery(db, api, resolveApiKey, applyWrites = applyWrites)
+      // The handler is a thunk: discovery forces it only when an album actually carries a
+      // federation directive, which is what keeps a pair-sync-only node from ever starting
+      // an endpoint. Note it takes the real store, never the dry-run facade - previewing is
+      // handled by giving out a handler that structurally cannot write.
+      runAnnotationDiscovery(
+        db,
+        api,
+        resolveApiKey,
+        applyWrites = applyWrites,
+        federation = () =>
+          if (!applyWrites) DryRunIntentHandler
+          else
+            federation
+              .map((node, _, _) => NodeIntentHandler(node, fedStore, db))
+              .getOrElse(FederationIntentHandler.Disabled),
+      )
 
       val (peers, pairs) = connect(db.xa):
         (loadEnabledPeers(), loadEnabledPairs(cli.pairFilter))
@@ -375,8 +392,9 @@ def main(args: String*): Unit =
 
       // Federation groups reconcile alongside pairs. A group that fails is logged and
       // retried next cycle: one unreachable peer must not stop the others.
-      federation.foreach { (_, groupSync, _) =>
-        fedStore.listEnabledGroups().foreach { group =>
+      val groups = fedStore.listEnabledGroups()
+      if (groups.nonEmpty) federation.foreach { (_, groupSync, _) =>
+        groups.foreach { group =>
           try {
             val result = groupSync.syncGroup(group, applyWrites)
             println(
@@ -413,6 +431,10 @@ def main(args: String*): Unit =
     }
 
     try {
+      if (cli.serve) federation.foreach { (_, _, transport) =>
+        println(s"[federation] serving on ${transport.localAddresses().mkString(", ")}")
+      }
+
       federation.foreach { (node, _, _) =>
         // Mint an invite for an album, creating its group on first use.
         cli.inviteAlbums.foreach { albumId =>
@@ -511,7 +533,7 @@ def main(args: String*): Unit =
           }
       }
     }
-    } finally federation.foreach((_, _, transport) => transport.close())
+    } finally if (federationStarted) federation.foreach((_, _, transport) => transport.close())
   } finally {
     db.dataSource.close()
     backend.close()

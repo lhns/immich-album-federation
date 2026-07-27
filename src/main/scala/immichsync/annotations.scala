@@ -24,6 +24,7 @@ import com.augustnagro.magnum.*
 
 import java.security.SecureRandom
 import scala.collection.mutable
+import scala.util.control.NonFatal
 
 case class SyncAnnotation(
   group: String,
@@ -33,11 +34,47 @@ case class SyncAnnotation(
   allowedOwners: Option[Set[String]] = None,
 )
 
-case class ParsedAnnotations(annotations: Seq[SyncAnnotation], warnings: Seq[String])
+/** What a federation directive asks for. */
+enum DirectiveKind:
+  case Invite, Group, Rearm
+
+/** One `[sync verb:argument]` directive as it appears in a description.
+  *
+  * `raw` is the exact matched text, which is what the rewriter splices out: keeping it
+  * means the rewrite never has to reproduce the spelling - whitespace, casing, line
+  * wrapping - that the operator actually typed.
+  *
+  * `kind = None` means "recognised as a directive but not actionable" (unknown verb, or a
+  * malformed argument). That is deliberately not the same as "not a directive": an album
+  * carrying a typo must still be kept away from pair-token auto-stamping.
+  */
+case class SyncDirective(kind: Option[DirectiveKind], argument: String, raw: String)
+
+case class ParsedAnnotations(
+  annotations: Seq[SyncAnnotation],
+  warnings: Seq[String],
+  directives: Seq[SyncDirective] = Seq.empty,
+)
 
 private val SyncAnnotationRe =
   """\[sync\s+([A-Za-z0-9._-]{3,64})((?:\s+[^\s\]=]+=[^\s\]]+)*)\s*\]""".r
 private val LegacyMirrorRe = """\[mirror\s[^\]]*\]""".r
+
+// Federation directives: `[sync verb:argument]`. A separate pattern rather than an
+// extension of SyncAnnotationRe, and the two languages cannot overlap: a group token
+// excludes ':' and caps at 64 characters, so no directive can ever parse as a token and no
+// existing description changes meaning.
+//
+// Both verb and argument are captured loosely and validated in code, so a typo warns
+// instead of falling through to "no annotation at all" - which would auto-stamp a pair
+// token nobody asked for. `[^\]]` cannot cross a closing bracket, so a directive never
+// swallows an annotation that follows it. The length cap bounds the work a hostile
+// description can cause.
+private val SyncDirectiveRe = """\[sync\s+([A-Za-z]{3,16})\s*:\s*([^\]]{1,8192})\]""".r
+
+private val InvitePayloadRe = """^[a-z2-7]{32,}$""".r
+private val GroupUidRe = """^[a-z2-7]{8,64}$""".r
+private val RearmKeyRe = """^[A-Za-z0-9_-]{6,128}$""".r
 
 def parseSyncAnnotations(description: String): ParsedAnnotations =
   val annotations = mutable.ArrayBuffer.empty[SyncAnnotation]
@@ -71,7 +108,40 @@ def parseSyncAnnotations(description: String): ParsedAnnotations =
     }
     if (valid) annotations += SyncAnnotation(group, deletes, direction, allowedPeers, allowedOwners)
   }
-  ParsedAnnotations(annotations.toSeq, warnings.toSeq)
+
+  val directives = mutable.ArrayBuffer.empty[SyncDirective]
+  SyncDirectiveRe.findAllMatchIn(description).foreach { m =>
+    val verb = m.group(1).toLowerCase
+    // Whitespace inside the argument is dropped: an invite payload is hundreds of
+    // characters and terminals, chat clients and paste buffers wrap it. Every argument we
+    // accept is base32 or a key, so there is no whitespace to preserve.
+    val argument = m.group(2).replaceAll("\\s+", "")
+    val raw = m.matched
+
+    // `normalised` is what the handler acts on; `raw` is what the rewriter removes.
+    def accept(kind: DirectiveKind, normalised: String): SyncDirective =
+      SyncDirective(Some(kind), normalised, raw)
+
+    def reject(complaint: String): SyncDirective =
+      warnings += complaint
+      SyncDirective(None, argument, raw)
+
+    directives += (verb match {
+      case "invite" if InvitePayloadRe.matches(argument.toLowerCase) =>
+        accept(DirectiveKind.Invite, argument.toLowerCase)
+      case "invite" => reject(s"invite payload in '$raw' is not valid base32, ignoring it")
+      case "group" if GroupUidRe.matches(argument.toLowerCase) =>
+        accept(DirectiveKind.Group, argument.toLowerCase)
+      case "group" => reject(s"group uid in '$raw' is malformed, ignoring it")
+      // Re-arm keys keep their case: they are opaque credentials compared byte for byte
+      // against a stored value, and silently normalising one would break the lookup.
+      case "rearm" if RearmKeyRe.matches(argument) => accept(DirectiveKind.Rearm, argument)
+      case "rearm" => reject(s"re-arm key in '$raw' is malformed, ignoring it")
+      case other => reject(s"unknown sync directive '$other' in '$raw', ignoring it")
+    })
+  }
+
+  ParsedAnnotations(annotations.toSeq, warnings.toSeq, directives.toSeq)
 
 private val Base32Alphabet = "abcdefghijklmnopqrstuvwxyz234567"
 
@@ -89,6 +159,40 @@ private[immichsync] def base32(bytes: Array[Byte]): String =
   }
   if (bits > 0) sb.append(Base32Alphabet(((buffer << (5 - bits)) & 31).toInt))
   sb.toString
+
+/** Splices one annotation out of a description, or replaces it in place.
+  *
+  * Acts on the first occurrence of `target`, which is the exact text that was matched. Only
+  * the seam is normalised - everything else keeps whatever formatting its owner gave it. An
+  * annotation on its own line takes the line with it; an inline one collapses to a single
+  * space. A description whose only content was the annotation comes back empty.
+  *
+  * An absent target is a no-op rather than an error: by the time a rewrite runs, a
+  * concurrent edit may already have removed it.
+  */
+private[immichsync] def rewriteAnnotation(
+    description: String,
+    target: String,
+    replacement: Option[String],
+): String =
+  val index = description.indexOf(target)
+  if (index < 0) description
+  else {
+    val before = description.substring(0, index)
+    val after = description.substring(index + target.length)
+    val spliced = replacement match {
+      case Some(text) => before + text + after
+      case None =>
+        val rest = after.replaceAll("^[ \t]+", "")
+        val ownLine = (before.isEmpty || before.endsWith("\n")) && (rest.isEmpty || rest.startsWith("\n"))
+        if (ownLine) before + rest.stripPrefix("\n")
+        else {
+          val head = before.replaceAll("[ \t]+$", "")
+          if (head.nonEmpty && rest.nonEmpty && !rest.startsWith("\n")) head + " " + rest else head + rest
+        }
+    }
+    spliced.stripTrailing()
+  }
 
 def generateGroupToken(random: SecureRandom = new SecureRandom()): String =
   val bytes = new Array[Byte](8)
@@ -117,11 +221,48 @@ case class DiscoveredLink(
   propagateDeletes: Boolean,
 )
 
+/** A federation action a description asked for.
+  *
+  * Pure output of planDiscovery. Carrying the description as it was scanned is what lets
+  * the executor rewrite it without a second read, and therefore without racing itself.
+  */
+case class FederationIntent(
+  peerId: Long,
+  albumId: String,
+  albumName: String,
+  description: String,
+  directive: SyncDirective,
+)
+
+/** What a handler did about an intent, and what should happen to the annotation. */
+enum IntentOutcome:
+  /** The state change happened; rewrite the annotation (None removes it). */
+  case Done(replacement: Option[String], message: String)
+  /** Nothing changed. The annotation stays, so the operator can retry or delete it. */
+  case Failed(message: String)
+  /** Recognised and deliberately not executed: a dry run, or no federation node here. */
+  case Skipped(message: String)
+
+/** Performs federation actions found in album descriptions.
+  *
+  * The interface lives here rather than in the federation package so that discovery, which
+  * is otherwise oblivious to federation, needs no dependency on it.
+  */
+trait FederationIntentHandler:
+  def handle(intent: FederationIntent): IntentOutcome
+
+object FederationIntentHandler:
+  val Disabled: FederationIntentHandler = intent =>
+    IntentOutcome.Skipped(
+      s"album ${intent.albumId} carries ${intent.directive.raw} but federation is not active on this node"
+    )
+
 case class DiscoveryPlan(
   autoAnnotations: Seq[AutoAnnotation],
   memberships: Seq[AlbumMembership],
   links: Seq[DiscoveredLink],
   warnings: Seq[String],
+  federationIntents: Seq[FederationIntent] = Seq.empty,
 )
 
 // Pure: computes annotation stamps, group memberships and pairwise links from the
@@ -135,6 +276,7 @@ def planDiscovery(
   val warnings = mutable.ArrayBuffer.empty[String]
   val autoAnnotations = mutable.ArrayBuffer.empty[AutoAnnotation]
   val memberships = mutable.ArrayBuffer.empty[AlbumMembership]
+  val federationIntents = mutable.ArrayBuffer.empty[FederationIntent]
 
   albumsByPeer.toSeq.sortBy(_._1).foreach { (peerId, albums) =>
     val peerName = peerNameById.getOrElse(peerId, peerId.toString)
@@ -148,7 +290,20 @@ def planDiscovery(
           allowedPeers = annotation.allowedPeers,
           allowedOwners = annotation.allowedOwners,
         )
+      // Federation directives are actioned by the caller's handler, regardless of which
+      // branch below runs: a pair token and a group marker can coexist on one album.
+      parsed.directives.filter(_.kind.isDefined).foreach { directive =>
+        federationIntents += FederationIntent(peerId, album.id, album.albumName, album.description, directive)
+      }
+
       parsed.annotations match {
+        case Seq() if parsed.directives.nonEmpty =>
+          // A directive is a complete statement of intent: this album is handled by the
+          // federation path, not by pair tokens. Stamping it would invent a single-member
+          // pair group nobody asked for, and would race the rewrite the directive is about
+          // to trigger. An unparseable directive counts too - warning about a typo beats
+          // acting on it.
+          memberships += AlbumMembership(peerId, album.id, None, None, None, ownerEmail = album.ownerEmail)
         case Seq() =>
           // Shared with the sync user but not yet annotated: stamp it with a fresh
           // group token. It becomes a single-member group and links to nothing until
@@ -221,7 +376,7 @@ def planDiscovery(
     }
   }
 
-  DiscoveryPlan(autoAnnotations.toSeq, memberships.toSeq, links.toSeq, warnings.toSeq)
+  DiscoveryPlan(autoAnnotations.toSeq, memberships.toSeq, links.toSeq, warnings.toSeq, federationIntents.toSeq)
 
 case class PairUpdate(pairId: Long, mode: String, propagateDeletes: Boolean, reenable: Boolean)
 
@@ -338,11 +493,16 @@ def autoPairName(peerNameById: Map[Long, String], link: DiscoveredLink): String 
   val rightPeer = peerNameById.getOrElse(link.rightPeerId, link.rightPeerId.toString)
   s"auto/$leftPeer-$rightPeer/${link.leftAlbumId.take(8)}-${link.rightAlbumId.take(8)}"
 
+/** @param federation supplies the handler for federation directives found in descriptions.
+  *                   A thunk, so a node is only brought up when an album actually asks for
+  *                   one: a pure pair-sync installation never opens a QUIC endpoint.
+  */
 def runAnnotationDiscovery(
     db: DbRuntime,
     api: ImmichApi,
     resolveApiKey: SyncPeer => String,
     applyWrites: Boolean,
+    federation: () => FederationIntentHandler = () => FederationIntentHandler.Disabled,
 ): Unit =
   val peers = connect(db.xa)(loadEnabledPeers())
   if (peers.isEmpty) {
@@ -358,6 +518,54 @@ def runAnnotationDiscovery(
 
     val plan = planDiscovery(peers, albumsByPeer)
     plan.warnings.foreach(w => println(s"[discover] $w"))
+
+    // Federation directives run before stamping. planDiscovery guarantees the two never
+    // target the same album, so the order only matters for readability of the log.
+    if (plan.federationIntents.nonEmpty) {
+      val handler = federation()
+      plan.federationIntents.groupBy(intent => (intent.peerId, intent.albumId)).toSeq.sortBy(_._1).foreach {
+        case ((peerId, albumId), intents) =>
+          val original = intents.head.description
+          // The state change comes first and the rewrite second, deliberately. Rewriting
+          // first would destroy the only copy of an invite secret (invites are stored
+          // hashed; the plaintext lives nowhere else) while leaving the album claiming a
+          // group it never joined. State-first leaves the secret in place for one more
+          // cycle - an exposure ADR 0018 already accepts - and self-heals, because the next
+          // pass sees the invite alongside an existing group and rewrites without redeeming.
+          val rewritten = intents.foldLeft(original) { (description, intent) =>
+            val outcome =
+              try handler.handle(intent)
+              catch
+                case NonFatal(e) =>
+                  IntentOutcome.Failed(s"${intent.directive.raw} failed: ${Option(e.getMessage).getOrElse(e.toString)}")
+            outcome match {
+              case IntentOutcome.Done(replacement, message) =>
+                println(s"[discover] $message")
+                rewriteAnnotation(description, intent.directive.raw, replacement)
+              case IntentOutcome.Failed(message) =>
+                // The annotation stays so the operator can retry or remove it. Silently
+                // consuming a credential that was never applied is far worse than a
+                // warning that repeats.
+                System.err.println(s"[discover] $message; annotation left in place")
+                description
+              case IntentOutcome.Skipped(message) =>
+                println(s"[discover] $message")
+                description
+            }
+          }
+          if (rewritten != original) {
+            // One PATCH per album, from the folded result: updateAlbumDescription replaces
+            // the whole field, so two writes off the same base would have the second undo
+            // the first.
+            try effectiveApi.updateAlbumDescription(Album(serverByPeerId(peerId), albumId), rewritten)
+            catch
+              case NonFatal(e) =>
+                System.err.println(
+                  s"[discover] could not rewrite album $albumId's description: ${Option(e.getMessage).getOrElse(e.toString)}"
+                )
+          }
+      }
+    }
 
     plan.autoAnnotations.foreach { annotation =>
       effectiveApi.updateAlbumDescription(Album(serverByPeerId(annotation.peerId), annotation.albumId), annotation.newDescription)
