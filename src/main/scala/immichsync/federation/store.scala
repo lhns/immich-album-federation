@@ -57,6 +57,10 @@ trait FederationStore:
   def findPeerByPublicKey(publicKey: String): Option[FedPeer]
   def findPeerByNodeId(nodeId: String): Option[FedPeer]
   def listPeers(): Vector[FedPeer]
+  /** Records a peer we chose to trust (the redeeming side of a pairing, which holds the
+    * invite rather than issuing it). Returns the existing row if it is already known.
+    */
+  def pinPeer(nodeId: String, publicKey: String, label: Option[String], addresses: Seq[String]): FedPeer
   def recordPeerSeen(peerId: Long): Unit
   def setPeerEnabled(nodeId: String, enabled: Boolean): Boolean
   def rememberAddresses(peerId: Long, addresses: Seq[String], source: String): Unit
@@ -75,6 +79,22 @@ trait FederationStore:
     * second redemption of the same secret finds nothing, even under a race.
     */
   def consumeInvite(secretHash: String, peerId: Long): Option[FedGroup]
+  /** Redeems an invite and records the peering it authorizes, in one transaction.
+    *
+    * Consuming the invite, pinning the joining node's key and admitting it to the group
+    * either all happen or none do. Doing them separately would leave a peer paired by a
+    * failed redemption, or an invite spent with nobody admitted.
+    *
+    * @return the group joined and the peer as now stored, or None if the invite was not
+    *         valid, unused and unexpired
+    */
+  def redeemInvite(
+      secretHash: String,
+      nodeId: String,
+      publicKey: String,
+      label: Option[String],
+      addresses: Seq[String],
+  ): Option[(FedGroup, FedPeer)]
   def pendingInviteCount(groupId: Long): Int
 
   def localFactsSince(groupId: Long, since: Long, limit: Int): Vector[Fact]
@@ -119,6 +139,17 @@ case class DbFederationStore(db: DbRuntime) extends FederationStore:
 
   override def listPeers(): Vector[FedPeer] = connect(db.xa)(selectPeers())
 
+  override def pinPeer(nodeId: String, publicKey: String, label: Option[String], addresses: Seq[String]): FedPeer =
+    transact(db.xa):
+      val peerId = selectPeerByNodeId(nodeId) match {
+        case Some(existing) => existing.id
+        case None => insertPeer(nodeId, publicKey, label)
+      }
+      addresses.filter(_.nonEmpty).distinct.foreach(upsertAddress(peerId, _, "invite"))
+      selectPeerByNodeId(nodeId).getOrElse(
+        throw new IllegalStateException(s"peer $nodeId vanished immediately after pinning")
+      )
+
   override def recordPeerSeen(peerId: Long): Unit =
     transact(db.xa)(updatePeerSeen(peerId))
 
@@ -160,6 +191,30 @@ case class DbFederationStore(db: DbRuntime) extends FederationStore:
       // report success no matter how their reads interleave.
       val consumed = updateInviteConsumed(secretHash, peerId)
       if (consumed) selectGroupByInviteHash(secretHash) else None
+
+  override def redeemInvite(
+      secretHash: String,
+      nodeId: String,
+      publicKey: String,
+      label: Option[String],
+      addresses: Seq[String],
+  ): Option[(FedGroup, FedPeer)] =
+    try
+      transact(db.xa):
+        // The peer row is created first so the invite can reference it, but the UPDATE is
+        // what decides whether any of this counts: if it consumes nothing, the throw rolls
+        // the whole transaction back and no peering was ever recorded.
+        val peerId = selectPeerByNodeId(nodeId) match {
+          case Some(existing) => existing.id
+          case None => insertPeer(nodeId, publicKey, label)
+        }
+        if (!updateInviteConsumed(secretHash, peerId)) throw InviteNotRedeemable
+        val group = selectGroupByInviteHash(secretHash).getOrElse(throw InviteNotRedeemable)
+        insertMember(group.id, peerId)
+        addresses.filter(_.nonEmpty).distinct.foreach(upsertAddress(peerId, _, "invite"))
+        val peer = selectPeerByNodeId(nodeId).getOrElse(throw InviteNotRedeemable)
+        Some((group, peer))
+    catch case InviteNotRedeemable => None
 
   override def pendingInviteCount(groupId: Long): Int = connect(db.xa)(countPendingInvites(groupId))
 
@@ -214,6 +269,11 @@ case class DbFederationStore(db: DbRuntime) extends FederationStore:
 
   override def quarantine(groupId: Long, reason: String, rearmKey: String): Unit =
     transact(db.xa)(updateQuarantined(groupId, reason, rearmKey))
+
+/** Rolls back a redemption that turned out not to be authorized. Not an error condition:
+  * an invite being spent, expired or unknown is the common case for a replayed link.
+  */
+private object InviteNotRedeemable extends RuntimeException("invite is not redeemable") with scala.util.control.NoStackTrace
 
 // -- SQL -------------------------------------------------------------------------------
 
