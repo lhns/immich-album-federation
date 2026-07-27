@@ -1,5 +1,10 @@
 # 0011 — One config file carries the topology and the API keys
 
+> **Partly superseded by [0014](0014-peer-to-peer-nodes.md).**
+> One config holding several participants' API keys is the centralized model federation
+> replaces. A node's config carries only its own credentials.
+
+
 ## Context
 Configuration started split across three places: peers in the database, API keys in one
 environment variable per peer, and a host allow/block list plus private-network guard for

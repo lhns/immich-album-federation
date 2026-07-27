@@ -18,3 +18,18 @@ Each one states the context, the decision, its consequences, and what was reject
 | [0011](0011-single-config-file.md) | One config file carries the topology and the API keys |
 | [0012](0012-portable-sql.md) | Postgres in production, H2 in tests, so only portable SQL |
 | [0013](0013-single-writer.md) | One writer per database; pairs sharing an album are serialized |
+| [0014](0014-peer-to-peer-nodes.md) | Every participant runs a node; nobody holds anyone else's keys |
+| [0015](0015-delta-pull-of-facts.md) | Nodes exchange CRDT facts by delta pull, not activity messages |
+| [0016](0016-single-writer-facts.md) | One writer per key: facts are a single-writer CRDT |
+| [0017](0017-iroh-as-the-only-transport.md) | iroh QUIC is the only transport; dial by key, no PKI, no ports |
+| [0018](0018-invite-pairing.md) | Pairing needs a one-time invite, and album access is a second consent |
+| [0019](0019-own-timeline-mode.md) | Synced photos may land in the user's own timeline |
+
+## Design documents
+
+Longer than an ADR, for things that need a shape rather than a decision.
+
+| Document | Contents |
+|---|---|
+| [federation.md](../design/federation.md) | Threat model, pairing, the fact model and its merge table, a cycle, failure behaviour, deployment shapes |
+| [protocol-v1.md](../design/protocol-v1.md) | Normative wire specification: framing, operations, errors, invite format |

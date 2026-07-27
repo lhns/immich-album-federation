@@ -1,5 +1,10 @@
 # 0004 — The tool acts only as a dedicated sync user; sharing is the opt-in
 
+> **Partly superseded by [0014](0014-peer-to-peer-nodes.md) and [0019](0019-own-timeline-mode.md).**
+> A federation node holds only its own credentials, so the sync user became a choice rather
+> than a requirement. It remains the default for pair sync.
+
+
 ## Context
 The tool needs credentials on every instance. Using an owner's (or admin's) API key gives
 it the run of the whole library, and makes "which albums participate?" a configuration

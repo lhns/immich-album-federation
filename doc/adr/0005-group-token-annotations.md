@@ -1,5 +1,10 @@
 # 0005 — Albums are linked by a `[sync <token>]` annotation in their description
 
+> **Partly superseded by [0018](0018-invite-pairing.md).**
+> The shared token still links albums on one node. Across nodes it is a bearer secret, so
+> federation uses one-time invites instead.
+
+
 ## Context
 Linking albums across instances should be possible from the Immich UI, without editing
 server-side configuration and without copying UUIDs around. An earlier design used mutual
