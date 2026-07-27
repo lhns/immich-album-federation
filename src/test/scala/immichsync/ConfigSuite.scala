@@ -22,11 +22,12 @@ class ConfigSuite extends munit.FunSuite:
 
   test("config: parses peers and pairs") {
     val config = parseSyncConfig(validYaml).fold(e => fail(e), identity)
-    assertEquals(config.peers.map(_.name), List("source", "target"))
-    assertEquals(config.peers.head.apiKey, "source-key")
+    assertEquals(config.allInstances.map(_.name), List("source", "target"))
+    assertEquals(config.allInstances.head.apiKey, "source-key")
     val pair = config.allPairs.head
     assertEquals(pair.name, "family")
-    assertEquals(pair.left, PairEndpointConfig("source", uuidA))
+    assertEquals(pair.left.instanceName, "source")
+    assertEquals(pair.left.album, uuidA)
     assertEquals(pair.deletes, Some(false))
     assertEquals(pair.trashOrphans, None)
     assert(validateSyncConfig(config).isEmpty)
@@ -46,20 +47,20 @@ class ConfigSuite extends munit.FunSuite:
 
   test("config: validation catches duplicates, unknown peers, bad mode and self links") {
     val config = SyncConfig(
-      peers = List(
+      instances = Some(List(
         PeerConfig("source", "http://a", "K1"),
         PeerConfig("SOURCE", "http://b", "K2"),
-      ),
+      )),
       pairs = Some(List(
-        PairConfig("p1", PairEndpointConfig("source", uuidA), PairEndpointConfig("nowhere", uuidB)),
-        PairConfig("p1", PairEndpointConfig("source", uuidA), PairEndpointConfig("source", uuidA), mode = Some("sideways")),
-        PairConfig("p2", PairEndpointConfig("source", uuidA), PairEndpointConfig("source", uuidB), maxRemovalFraction = Some(1.5)),
+        PairConfig("p1", PairEndpointConfig.of("source", uuidA), PairEndpointConfig.of("nowhere", uuidB)),
+        PairConfig("p1", PairEndpointConfig.of("source", uuidA), PairEndpointConfig.of("source", uuidA), mode = Some("sideways")),
+        PairConfig("p2", PairEndpointConfig.of("source", uuidA), PairEndpointConfig.of("source", uuidB), maxRemovalFraction = Some(1.5)),
       )),
     )
     val errors = validateSyncConfig(config)
     assert(errors.exists(_.contains("duplicate peer name")))
     assert(errors.exists(_.contains("duplicate pair name")))
-    assert(errors.exists(_.contains("unknown peer 'nowhere'")))
+    assert(errors.exists(_.contains("unknown instance 'nowhere'")))
     assert(errors.exists(_.contains("invalid mode 'sideways'")))
     assert(errors.exists(_.contains("links an album to itself")))
     assert(errors.exists(_.contains("invalid maxRemovalFraction")))
@@ -71,9 +72,9 @@ class ConfigSuite extends munit.FunSuite:
 
   test("config: validation catches negative thresholds and empty pair names") {
     val config = SyncConfig(
-      peers = List(PeerConfig("source", "http://a", "K1", maxRemovalCount = Some(-1))),
+      instances = Some(List(PeerConfig("source", "http://a", "K1", maxRemovalCount = Some(-1)))),
       pairs = Some(List(
-        PairConfig("  ", PairEndpointConfig("source", uuidA), PairEndpointConfig("source", uuidB), maxRemovalCount = Some(-5)),
+        PairConfig("  ", PairEndpointConfig.of("source", uuidA), PairEndpointConfig.of("source", uuidB), maxRemovalCount = Some(-5)),
       )),
     )
     val errors = validateSyncConfig(config)

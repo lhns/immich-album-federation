@@ -1,17 +1,26 @@
 # The config file: the single place instances are defined, loaded via
 # --config=path or IMMICH_SYNC_CONFIG.
-# Peers are equal participants (there is no source/target); list as many as you
-# like, and any albums sharing a [sync <group>] token sync n-way across them.
-# Peers are keyed by name: changing a baseUrl updates the existing peer row and
+# Instances are equal participants (there is no source/target); list as many as
+# you like, and any albums sharing a [sync <group>] token sync n-way across them.
+# Instances are keyed by name: changing a baseUrl updates the existing row and
 # keeps its stable id, so hostname changes never orphan sync state.
 # Each apiKey belongs to that instance's DEDICATED SYNC USER (see README).
 # This file contains secrets: keep it out of version control (gitignored here)
 # and mount it read-only.
-peers:
+# Federation with other people's nodes (doc/design/federation.md). Optional: leave
+# it out and this stays a pure pair-sync install that never opens a network port.
+# node:
+#   relays: disabled     # disabled = direct connections only, including air-gapped
+#                        # default  = use n0's relays to hole punch between home networks
+#   bindPort: 0          # 0 = ephemeral; pinning a port improves hole punching
+
+# The local Immich servers this node holds keys for. Older configs call this
+# 'peers:', which still works - the word now means a federation peer instead.
+instances:
   - name: alpha
     baseUrl: http://192.168.1.10:2283
     apiKey: replace_me
-    # enabled: false           # server-level pause: skips all this peer's pairs
+    # enabled: false           # server-level pause: skips all this instance's pairs
     # maxRemovalCount: 25      # per-server circuit-breaker overrides
     # maxRemovalFraction: 0.3
     # cleanupOrphans: true     # trash tool-uploaded assets no album references (README)
@@ -30,8 +39,8 @@ peers:
 # descriptions.
 pairs:
   - name: family
-    left: { peer: alpha, album: aaaaaaaa-1111-2222-3333-444444444444 }
-    right: { peer: beta, album: bbbbbbbb-1111-2222-3333-444444444444 }
+    left: { instance: alpha, album: aaaaaaaa-1111-2222-3333-444444444444 }
+    right: { instance: beta, album: bbbbbbbb-1111-2222-3333-444444444444 }
     mode: bidirectional        # bidirectional | left_to_right | right_to_left
     deletes: true              # propagate album-membership removals (default true)
     trashOrphans: true         # trash tool-uploaded assets orphaned by a removal

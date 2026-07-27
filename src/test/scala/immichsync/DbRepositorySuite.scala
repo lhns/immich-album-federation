@@ -294,10 +294,10 @@ class DbRepositorySuite extends munit.FunSuite:
 
   test("per-peer circuit-breaker thresholds are stored and loaded") {
     withDb { db =>
-      applySyncConfig(db, SyncConfig(peers = List(
+      applySyncConfig(db, SyncConfig(instances = Some(List(
         leftPeerCfg.copy(maxRemovalCount = Some(100), maxRemovalFraction = Some(0.9)),
         rightPeerCfg,
-      )))
+      ))))
       val peers = connect(db.xa)(loadEnabledPeers())
       val left = peers.find(_.name == "left").get
       val right = peers.find(_.name == "right").get
@@ -306,7 +306,7 @@ class DbRepositorySuite extends munit.FunSuite:
       assertEquals(right.maxRemovalCount, None)
 
       // Upsert clears overrides when the config drops them.
-      applySyncConfig(db, SyncConfig(peers = List(leftPeerCfg, rightPeerCfg)))
+      applySyncConfig(db, SyncConfig(instances = Some(List(leftPeerCfg, rightPeerCfg))))
       assertEquals(connect(db.xa)(loadEnabledPeers()).find(_.name == "left").get.maxRemovalCount, None)
     }
   }
@@ -314,11 +314,11 @@ class DbRepositorySuite extends munit.FunSuite:
   test("config application on H2: peer upsert keeps ids stable, endpoint change forces additive") {
     withDb { db =>
       val config = SyncConfig(
-        peers = List(leftPeerCfg, rightPeerCfg),
+        instances = Some(List(leftPeerCfg, rightPeerCfg)),
         pairs = Some(List(PairConfig(
           "family",
-          PairEndpointConfig("left", "album-1"),
-          PairEndpointConfig("right", "album-2"),
+          PairEndpointConfig.of("left", "album-1"),
+          PairEndpointConfig.of("right", "album-2"),
         ))),
       )
       applySyncConfig(db, config)
@@ -328,7 +328,7 @@ class DbRepositorySuite extends munit.FunSuite:
       assert(pair1.propagateDeletes) // deletes defaults to true
 
       // Hostname change: same peer id afterwards.
-      applySyncConfig(db, config.copy(peers = List(leftPeerCfg.copy(baseUrl = "http://left-new.local"), rightPeerCfg)))
+      applySyncConfig(db, config.copy(instances = Some(List(leftPeerCfg.copy(baseUrl = "http://left-new.local"), rightPeerCfg))))
       val leftAfter = connect(db.xa)(loadEnabledPeers()).find(_.name == "left").get
       assertEquals(leftAfter.id, leftPeer.id)
       assertEquals(leftAfter.baseUrl, "http://left-new.local")
@@ -337,8 +337,8 @@ class DbRepositorySuite extends munit.FunSuite:
       transact(db.xa)(updatePairForceAdditive(pair1.id, forceAdditive = false))
       applySyncConfig(db, config.copy(pairs = Some(List(PairConfig(
         "family",
-        PairEndpointConfig("left", "album-OTHER"),
-        PairEndpointConfig("right", "album-2"),
+        PairEndpointConfig.of("left", "album-OTHER"),
+        PairEndpointConfig.of("right", "album-2"),
       )))))
       val pair2 = connect(db.xa)(selectPairByName("family")).get
       assertEquals(pair2.leftAlbumId, "album-OTHER")
@@ -390,10 +390,10 @@ class DbRepositorySuite extends munit.FunSuite:
 
   test("peer names match case-insensitively: renaming case keeps the same row") {
     withDb { db =>
-      applySyncConfig(db, SyncConfig(peers = List(leftPeerCfg, rightPeerCfg)))
+      applySyncConfig(db, SyncConfig(instances = Some(List(leftPeerCfg, rightPeerCfg))))
       val originalId = connect(db.xa)(loadEnabledPeers()).find(_.name == "left").get.id
 
-      applySyncConfig(db, SyncConfig(peers = List(leftPeerCfg.copy(name = "LEFT"), rightPeerCfg)))
+      applySyncConfig(db, SyncConfig(instances = Some(List(leftPeerCfg.copy(name = "LEFT"), rightPeerCfg))))
       val peers = connect(db.xa)(loadAllPeers())
       assertEquals(peers.size, 2)
       val renamed = peers.find(_.name == "LEFT").get
@@ -403,7 +403,7 @@ class DbRepositorySuite extends munit.FunSuite:
 
   test("orphan cleanup end-to-end: trashes only true orphans, logs, respects dry-run and quarantine") {
     withDb { db =>
-      applySyncConfig(db, SyncConfig(peers = List(leftPeerCfg.copy(cleanupOrphans = Some(true)), rightPeerCfg)))
+      applySyncConfig(db, SyncConfig(instances = Some(List(leftPeerCfg.copy(cleanupOrphans = Some(true)), rightPeerCfg))))
       val peers = connect(db.xa)(loadEnabledPeers())
       val peer = peers.find(_.name == "left").get
       assert(peer.cleanupOrphans)

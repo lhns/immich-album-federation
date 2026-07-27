@@ -166,12 +166,17 @@ def main(args: String*): Unit =
     // memory for this process; the database never sees them.
     val syncConfig = cli.configFile.orElse(sys.env.get("IMMICH_SYNC_CONFIG").filter(_.nonEmpty)).map { path =>
       val config = loadSyncConfigFile(path)
-      config.peers.foreach(p => validateBaseUrl(p.baseUrl))
+      if (config.usesDeprecatedPeersKey)
+        println(
+          "[config] 'peers:' is deprecated and now means federation peers; rename it to " +
+            "'instances:' (the old key keeps working for now)"
+        )
+      config.allInstances.foreach(p => validateBaseUrl(p.baseUrl))
       applySyncConfig(db, config)
       config
     }
     val apiKeyByPeerName: Map[String, String] =
-      syncConfig.map(_.peers.map(p => p.name.toLowerCase -> p.apiKey).toMap).getOrElse(Map.empty)
+      syncConfig.map(_.allInstances.map(p => p.name.toLowerCase -> p.apiKey).toMap).getOrElse(Map.empty)
     def resolveApiKey(peer: SyncPeer): String =
       apiKeyByPeerName.getOrElse(
         peer.name.toLowerCase,
@@ -253,13 +258,24 @@ def main(args: String*): Unit =
       if (cli.listPeers && !federationCommand) None
       else {
         val identity = fedStore.loadOrCreateIdentity()
-        val relayPolicy = envOrDefault("IMMICH_FED_RELAYS", "disabled").trim.toLowerCase match {
+        // The config file declares the topology; the environment overrides it, which is
+        // what makes a one-off container run possible without editing the file.
+        val nodeConfig = syncConfig.flatMap(_.node)
+        val relaysSetting =
+          sys.env.get("IMMICH_FED_RELAYS").filter(_.nonEmpty)
+            .orElse(nodeConfig.flatMap(_.relays))
+            .getOrElse("disabled")
+        val relayPolicy = relaysSetting.trim.toLowerCase match {
           case "disabled" => RelayPolicy.Disabled
           case "default"  => RelayPolicy.Default
           case other =>
-            throw new RuntimeException(s"Invalid IMMICH_FED_RELAYS '$other' (use disabled or default)")
+            throw new RuntimeException(s"Invalid relay setting '$other' (use disabled or default)")
         }
-        val transport = new IrohTransport(identity, relayPolicy, envOrDefault("IMMICH_FED_BIND", "0.0.0.0:0"))
+        val bindAddress =
+          sys.env.get("IMMICH_FED_BIND").filter(_.nonEmpty)
+            .orElse(nodeConfig.flatMap(_.bindPort).map(port => s"0.0.0.0:$port"))
+            .getOrElse("0.0.0.0:0")
+        val transport = new IrohTransport(identity, relayPolicy, bindAddress)
         val allPeers = connect(db.xa)(loadAllPeers()).map(peer => peer.id -> peer).toMap
         def instanceFor(id: Long): SyncPeer =
           allPeers.getOrElse(id, throw new RuntimeException(s"No Immich instance with id $id in the config"))

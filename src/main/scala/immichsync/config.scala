@@ -1,6 +1,7 @@
 package immichsync
 
-// Declarative configuration file (YAML): the single place peers are defined.
+// Declarative configuration file (YAML): the single place local Immich instances are
+// defined.
 //
 // The database stays the source of truth for runtime state (runs, baselines,
 // tombstones, deletion history); the config file declares the topology and is
@@ -10,7 +11,11 @@ package immichsync
 // SYNC USER; keys are held in memory only and never persisted to the database,
 // which makes the config file the one secret to protect.
 //
-//   peers:
+//   node:                        # optional; federation (doc/design/federation.md)
+//     relays: disabled           # disabled = direct connections only | default = n0 relays
+//     bindPort: 0                # 0 = ephemeral; pinning a port improves hole punching
+//
+//   instances:                   # the local Immich servers this node talks to
 //     - name: alpha
 //       baseUrl: http://192.168.1.10:2283
 //       apiKey: <sync user's api key>
@@ -40,7 +45,21 @@ case class PeerConfig(
   cleanupOrphans: Option[Boolean] = None,
 ) derives YamlCodec
 
-case class PairEndpointConfig(peer: String, album: String) derives YamlCodec
+/** One side of a pair. `instance` is the current spelling; `peer` is the old one, kept
+  * working because "peer" now means a federation peer - a different thing entirely.
+  */
+case class PairEndpointConfig(
+  album: String,
+  instance: Option[String] = None,
+  peer: Option[String] = None,
+) derives YamlCodec {
+  def instanceName: String = instance.orElse(peer).getOrElse("")
+}
+
+object PairEndpointConfig:
+  /** Convenience for callers that always have both: the instance name and the album id. */
+  def of(instance: String, album: String): PairEndpointConfig =
+    PairEndpointConfig(album, instance = Some(instance))
 
 case class PairConfig(
   name: String,
@@ -53,11 +72,22 @@ case class PairConfig(
   maxRemovalFraction: Option[Double] = None,
 ) derives YamlCodec
 
+/** Federation settings for this node. Environment variables override these. */
+case class NodeConfig(
+  relays: Option[String] = None,
+  bindPort: Option[Int] = None,
+) derives YamlCodec
+
 case class SyncConfig(
-  peers: List[PeerConfig],
+  instances: Option[List[PeerConfig]] = None,
+  // Deprecated alias for `instances`, from before "peer" came to mean a federation peer.
+  peers: Option[List[PeerConfig]] = None,
   pairs: Option[List[PairConfig]] = None,
+  node: Option[NodeConfig] = None,
 ) derives YamlCodec {
+  def allInstances: List[PeerConfig] = instances.orElse(peers).getOrElse(List.empty)
   def allPairs: List[PairConfig] = pairs.getOrElse(List.empty)
+  def usesDeprecatedPeersKey: Boolean = instances.isEmpty && peers.isDefined
 }
 
 def parseSyncConfig(content: String): Either[String, SyncConfig] =
@@ -67,12 +97,25 @@ def validateSyncConfig(config: SyncConfig): Seq[String] =
   val errors = Seq.newBuilder[String]
   val validModes = Set("bidirectional", "left_to_right", "right_to_left")
 
-  val duplicatePeerNames = config.peers.groupBy(_.name.toLowerCase).filter(_._2.size > 1).keys
+  val duplicatePeerNames = config.allInstances.groupBy(_.name.toLowerCase).filter(_._2.size > 1).keys
   duplicatePeerNames.foreach(n => errors += s"duplicate peer name '$n'")
-  config.peers.filter(p => p.name.isEmpty || p.baseUrl.isEmpty || p.apiKey.isEmpty)
-    .foreach(p => errors += s"peer '${p.name}' has empty name, baseUrl or apiKey")
+  config.allInstances.filter(p => p.name.isEmpty || p.baseUrl.isEmpty || p.apiKey.isEmpty)
+    .foreach(p => errors += s"instance '${p.name}' has empty name, baseUrl or apiKey")
 
-  config.peers.foreach { peer =>
+  // Exactly one spelling: accepting both silently would leave it ambiguous which list wins.
+  if (config.instances.isDefined && config.peers.isDefined)
+    errors += "config has both 'instances:' and the deprecated 'peers:'; keep only 'instances:'"
+  if (config.allInstances.isEmpty) errors += "config declares no Immich instances"
+
+  config.node.flatMap(_.relays).foreach { relays =>
+    if (!Set("disabled", "default").contains(relays.trim.toLowerCase))
+      errors += s"node.relays must be 'disabled' or 'default', got '$relays'"
+  }
+  config.node.flatMap(_.bindPort).foreach { port =>
+    if (port < 0 || port > 65535) errors += s"node.bindPort $port is not a valid port"
+  }
+
+  config.allInstances.foreach { peer =>
     peer.maxRemovalFraction.foreach { f =>
       if (f <= 0 || f > 1) errors += s"peer '${peer.name}' has invalid maxRemovalFraction $f"
     }
@@ -81,16 +124,18 @@ def validateSyncConfig(config: SyncConfig): Seq[String] =
     }
   }
 
-  val peerNames = config.peers.map(_.name.toLowerCase).toSet
+  val peerNames = config.allInstances.map(_.name.toLowerCase).toSet
   val duplicatePairNames = config.allPairs.groupBy(_.name).filter(_._2.size > 1).keys
   duplicatePairNames.foreach(n => errors += s"duplicate pair name '$n'")
   config.allPairs.foreach { pair =>
     if (pair.name.trim.isEmpty) errors += "a pair has an empty name"
     Seq(pair.left, pair.right).foreach { endpoint =>
-      if (!peerNames.contains(endpoint.peer.toLowerCase))
-        errors += s"pair '${pair.name}' references unknown peer '${endpoint.peer}'"
+      if (endpoint.instanceName.isEmpty)
+        errors += s"pair '${pair.name}' has a side with no instance"
+      else if (!peerNames.contains(endpoint.instanceName.toLowerCase))
+        errors += s"pair '${pair.name}' references unknown instance '${endpoint.instanceName}'"
     }
-    if (pair.left.peer.equalsIgnoreCase(pair.right.peer) && pair.left.album == pair.right.album)
+    if (pair.left.instanceName.equalsIgnoreCase(pair.right.instanceName) && pair.left.album == pair.right.album)
       errors += s"pair '${pair.name}' links an album to itself"
     pair.mode.foreach { m =>
       if (!validModes.contains(m)) errors += s"pair '${pair.name}' has invalid mode '$m'"
@@ -203,13 +248,13 @@ def updateManualPair(
 
 def applySyncConfig(db: DbRuntime, config: SyncConfig): Unit =
   transact(db.xa):
-    config.peers.foreach(upsertPeer)
+    config.allInstances.foreach(upsertPeer)
 
   val peersByName = connect(db.xa)(loadAllPeers()).map(p => p.name.toLowerCase -> p).toMap
 
   config.allPairs.foreach { pairConfig =>
-    val leftPeer = peersByName(pairConfig.left.peer.toLowerCase)
-    val rightPeer = peersByName(pairConfig.right.peer.toLowerCase)
+    val leftPeer = peersByName(pairConfig.left.instanceName.toLowerCase)
+    val rightPeer = peersByName(pairConfig.right.instanceName.toLowerCase)
     val existing = connect(db.xa)(selectPairByName(pairConfig.name))
     existing match {
       case None =>

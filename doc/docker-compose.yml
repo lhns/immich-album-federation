@@ -1,7 +1,7 @@
 # Quick-start deployment. Put this next to a sync.yaml (see sync.example.yaml),
 # then:  docker compose up -d
 # Starts in DRY_RUN mode: check the logs, then set DRY_RUN to "false".
-# All instance-specific settings (peers, API keys, thresholds) live in sync.yaml.
+# All instance-specific settings (instances, API keys, thresholds) live in sync.yaml.
 services:
   db:
     image: postgres:17-alpine
