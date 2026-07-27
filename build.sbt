@@ -25,12 +25,9 @@ lazy val root = (project in file("."))
       "org.scalameta" %% "munit" % "1.3.4" % Test,
       "com.h2database" % "h2" % "2.4.240" % Test,
     ),
-    // The natives bundled in computer.iroh:iroh:1.1.0 cannot bind an endpoint
-    // ("Missing or incompatible rustls crypto provider configured"), so tests load a
-    // locally built iroh_ffi instead. JNA searches jna.library.path before falling back
-    // to the copy inside the jar, which is what makes the override work.
+    // Fork tests: they load the iroh native library and open UDP sockets, and a wedged
+    // native cannot be unloaded or interrupted from inside the JVM that hosts it.
     Test / fork := true,
-    Test / javaOptions ++= sys.env.get("IROH_NATIVE_DIR").map(dir => s"-Djna.library.path=$dir").toSeq,
     assembly / mainClass := Some("immichsync.main"),
     assembly / assemblyJarName := "app.jar",
     assembly / assemblyMergeStrategy := {

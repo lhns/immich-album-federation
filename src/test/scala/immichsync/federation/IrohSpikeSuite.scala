@@ -54,7 +54,7 @@ class IrohSpikeSuite extends munit.FunSuite:
           val connection = suspending[Connection](accepting.connect(_))
           accepted.complete(connection.remoteId().toString)
           val stream = suspending[computer.iroh.BiStream](connection.acceptBi(_))
-          val request = suspending[Array[Byte]](stream.recv().`readToEnd-qim9Vi0`(4096, _))
+          val request = Suspend.blockingMangled[Array[Byte]](stream.recv(), "readToEnd-qim9Vi0", 4096)
           suspendingUnit(stream.send().writeAll("echo:".getBytes(UTF_8) ++ request, _))
           suspendingUnit(stream.send().finish(_))
           // Keep the connection alive until the client has read the response.
@@ -73,7 +73,7 @@ class IrohSpikeSuite extends munit.FunSuite:
       val stream = suspending[computer.iroh.BiStream](connection.openBi(_))
       suspendingUnit(stream.send().writeAll("ping".getBytes(UTF_8), _))
       suspendingUnit(stream.send().finish(_))
-      val response = suspending[Array[Byte]](stream.recv().`readToEnd-qim9Vi0`(4096, _))
+      val response = Suspend.blockingMangled[Array[Byte]](stream.recv(), "readToEnd-qim9Vi0", 4096)
       assertEquals(new String(response, UTF_8), "echo:ping")
 
       acceptor.join()
