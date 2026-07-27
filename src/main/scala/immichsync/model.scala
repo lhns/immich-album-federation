@@ -53,6 +53,15 @@ case class CliConfig(
   unblockAssetIds: List[String],
   discoverOnly: Boolean,
   configFile: Option[String],
+  // Federation (doc/design/federation.md). Absent all of these, the node never starts an
+  // endpoint and the tool behaves exactly as it did before federation existed.
+  serve: Boolean = false,
+  inviteAlbums: List[String] = List.empty,
+  joinInvite: Option[String] = None,
+  joinAlbum: Option[String] = None,
+  listPeers: Boolean = false,
+  unpairNodes: List[String] = List.empty,
+  instanceName: Option[String] = None,
 )
 
 case class Thresholds(maxRemovalCount: Int, maxRemovalFraction: Double)

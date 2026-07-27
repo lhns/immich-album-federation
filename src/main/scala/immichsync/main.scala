@@ -1,6 +1,7 @@
 package immichsync
 
 import com.augustnagro.magnum.*
+import immichsync.federation.*
 import sttp.client4.DefaultSyncBackend
 
 import java.net.URI
@@ -54,6 +55,20 @@ def parseArgs(args: Array[String]): CliConfig =
     case (acc, arg) if arg.startsWith("--rearm=") =>
       val name = arg.stripPrefix("--rearm=").trim
       if (name.isEmpty) acc else acc.copy(rearmPairs = acc.rearmPairs :+ name)
+    case (acc, "--serve") => acc.copy(serve = true)
+    case (acc, "--peers") => acc.copy(listPeers = true)
+    case (acc, arg) if arg.startsWith("--invite=") =>
+      val album = arg.stripPrefix("--invite=").trim
+      if (album.isEmpty) acc else acc.copy(inviteAlbums = acc.inviteAlbums :+ album)
+    case (acc, arg) if arg.startsWith("--join=") =>
+      acc.copy(joinInvite = Some(arg.stripPrefix("--join=").trim).filter(_.nonEmpty))
+    case (acc, arg) if arg.startsWith("--album=") =>
+      acc.copy(joinAlbum = Some(arg.stripPrefix("--album=").trim).filter(_.nonEmpty))
+    case (acc, arg) if arg.startsWith("--unpair=") =>
+      val nodeId = arg.stripPrefix("--unpair=").trim
+      if (nodeId.isEmpty) acc else acc.copy(unpairNodes = acc.unpairNodes :+ nodeId)
+    case (acc, arg) if arg.startsWith("--instance=") =>
+      acc.copy(instanceName = Some(arg.stripPrefix("--instance=").trim).filter(_.nonEmpty))
     case (_, arg) =>
       throw new RuntimeException(s"Unknown argument: $arg")
   }
@@ -213,6 +228,51 @@ def main(args: String*): Unit =
 
     unblockAssets(cli.unblockAssetIds ++ sys.env.get("IMMICH_SYNC_UNBLOCK").map(parseCsvSet).getOrElse(Set.empty).toSeq.sorted)
 
+    // -- Federation -----------------------------------------------------------------
+    // A node is started only when federation is actually in use: either a command asked
+    // for it, or this database already has groups. Pure pair-sync installations never
+    // open a QUIC endpoint.
+    val fedStore = DbFederationStore(db)
+    val existingGroups = fedStore.listEnabledGroups()
+    val federationCommand =
+      cli.serve || cli.inviteAlbums.nonEmpty || cli.joinInvite.isDefined || cli.unpairNodes.nonEmpty
+    val federationActive = federationCommand || existingGroups.nonEmpty
+
+    val federation: Option[(FederationNode, GroupSync, FederationTransport)] =
+      if (!federationActive || cli.listPeers && !federationCommand) None
+      else {
+        val identity = fedStore.loadOrCreateIdentity()
+        val relayPolicy = envOrDefault("IMMICH_FED_RELAYS", "disabled").trim.toLowerCase match {
+          case "disabled" => RelayPolicy.Disabled
+          case "default"  => RelayPolicy.Default
+          case other =>
+            throw new RuntimeException(s"Invalid IMMICH_FED_RELAYS '$other' (use disabled or default)")
+        }
+        val transport = new IrohTransport(identity, relayPolicy, envOrDefault("IMMICH_FED_BIND", "0.0.0.0:0"))
+        val allPeers = connect(db.xa)(loadAllPeers()).map(peer => peer.id -> peer).toMap
+        def instanceFor(id: Long): SyncPeer =
+          allPeers.getOrElse(id, throw new RuntimeException(s"No Immich instance with id $id in the config"))
+        def serverFor(peer: SyncPeer) = ImmichServer(peer.baseUrl, resolveApiKey(peer))
+
+        val node = new FederationNode(identity, fedStore, transport, api, serverFor, instanceFor)
+        node.start()
+        println(s"[federation] node ${identity.nodeId}")
+        println(s"[federation] reachable at ${transport.localAddresses().mkString(", ")}")
+        val groupSync = new GroupSync(
+          fedStore,
+          db,
+          api,
+          transport,
+          identity,
+          serverFor,
+          instanceFor,
+          server => api.currentUserId(server),
+          transferConcurrency,
+        )
+        Some((node, groupSync, transport))
+      }
+
+
     def syncCycle(): Unit =
       runAnnotationDiscovery(db, api, resolveApiKey, applyWrites = applyWrites)
 
@@ -295,6 +355,97 @@ def main(args: String*): Unit =
         runOrphanCleanup(db, api, peers, resolveApiKey, applyWrites, cleanupConfig)
       }
 
+      // Federation groups reconcile alongside pairs. A group that fails is logged and
+      // retried next cycle: one unreachable peer must not stop the others.
+      federation.foreach { (_, groupSync, _) =>
+        fedStore.listEnabledGroups().foreach { group =>
+          try {
+            val result = groupSync.syncGroup(group, applyWrites)
+            println(
+              s"[group=${group.uid}] ${result.fetched} fetched, ${result.removed} removed, " +
+                s"${result.factsPublished} fact(s) published, ${result.peersReached} peer(s) reached" +
+                (if (result.peersUnreachable > 0) s", ${result.peersUnreachable} unreachable" else "")
+            )
+          } catch {
+            case NonFatal(e) =>
+              System.err.println(s"[group=${group.uid}] failed: ${Option(e.getMessage).getOrElse(e.toString)}")
+          }
+        }
+      }
+
+    if (cli.listPeers) {
+      // Listing needs no endpoint, so it works on a node that cannot currently bind.
+      val peers = fedStore.listPeers()
+      if (peers.isEmpty) println("No federation peers. Mint an invite with --invite=<albumId>.")
+      else {
+        println(f"${"NODE ID"}%-66s ${"STATE"}%-9s ADDRESSES")
+        peers.foreach { peer =>
+          val state = if (peer.enabled) "paired" else "unpaired"
+          println(f"${peer.nodeId}%-66s $state%-9s ${fedStore.addressesOf(peer.id).mkString(", ")}")
+        }
+      }
+    }
+
+    cli.unpairNodes.foreach { nodeId =>
+      // Unpairing stops exchange. It deliberately deletes nothing: photos already shared
+      // stay where they are, and re-pairing later needs a fresh invite.
+      if (!applyWrites) println(s"[federation] dry run: peer $nodeId left untouched")
+      else if (fedStore.setPeerEnabled(nodeId, false)) println(s"[federation] unpaired $nodeId (nothing was deleted)")
+      else println(s"[federation] no peer with node id $nodeId")
+    }
+
+    try {
+      federation.foreach { (node, _, _) =>
+        // Mint an invite for an album, creating its group on first use.
+        cli.inviteAlbums.foreach { albumId =>
+          val instance = cli.instanceName match {
+            case Some(name) =>
+              connect(db.xa)(loadAllPeers()).find(_.name.equalsIgnoreCase(name))
+                .getOrElse(throw new RuntimeException(s"No Immich instance named '$name' in the config"))
+            case None =>
+              val instances = connect(db.xa)(loadEnabledPeers())
+              if (instances.size == 1) instances.head
+              else
+                throw new RuntimeException(
+                  s"${instances.size} Immich instances configured; say which one with --instance=<name>"
+                )
+          }
+          val group = fedStore.findGroupByAlbum(instance.id, albumId).getOrElse {
+            val uid = Pairing.groupUid()
+            fedStore.createGroup(uid, instance.id, albumId)
+            fedStore.findGroupByUid(uid).get
+          }
+          val invite = node.pairing.mintInvite(group)
+          println(s"[federation] invite for album $albumId (group ${group.uid}), single use, valid 24h:")
+          println()
+          println(s"  $invite")
+          println()
+          println("[federation] give this to one person only. Redeem it on their node with:")
+          println(s"  --join=<invite> --album=<their album id>")
+        }
+
+        // Redeem someone else's invite.
+        cli.joinInvite.foreach { invite =>
+          val albumId = cli.joinAlbum.getOrElse(
+            throw new RuntimeException("--join needs --album=<albumId>: the local album that joins the group")
+          )
+          val instance = cli.instanceName match {
+            case Some(name) =>
+              connect(db.xa)(loadAllPeers()).find(_.name.equalsIgnoreCase(name))
+                .getOrElse(throw new RuntimeException(s"No Immich instance named '$name' in the config"))
+            case None =>
+              val instances = connect(db.xa)(loadEnabledPeers())
+              if (instances.size == 1) instances.head
+              else
+                throw new RuntimeException(
+                  s"${instances.size} Immich instances configured; say which one with --instance=<name>"
+                )
+          }
+          val group = node.pairing.redeem(invite, instance.id, albumId)
+          println(s"[federation] joined group ${group.uid}; album $albumId now federates")
+        }
+      }
+
     if (cli.rearmPairs.nonEmpty) {
       cli.rearmPairs.foreach { name =>
         if (!applyWrites) {
@@ -330,6 +481,7 @@ def main(args: String*): Unit =
           }
       }
     }
+    } finally federation.foreach((_, _, transport) => transport.close())
   } finally {
     db.dataSource.close()
     backend.close()

@@ -275,6 +275,122 @@ oldest first).
   other side but is not copied back either (a tombstone remembers the removal until the
   photo is deliberately re-added).
 
+## Federation: sharing with people who run their own Immich
+
+Everything above assumes one operator holding every API key. Federation is the other shape:
+**everyone runs their own node**, each holding credentials only for their own Immich, and the
+nodes talk to each other directly.
+
+Nobody can touch anybody else's library. Each node decides which albums it shares, who may
+join them, and which local account the incoming photos belong to — so a friend's photos can
+land in your **own timeline** instead of a sync user's.
+
+The full design is in [doc/design/federation.md](doc/design/federation.md); the wire format
+is specified in [doc/design/protocol-v1.md](doc/design/protocol-v1.md).
+
+### How nodes find each other
+
+A node's identity is an Ed25519 key pair, generated on first start and kept in its database.
+The public half **is** the address: peers dial it by key over QUIC (iroh), with TLS 1.3 using
+raw public keys. That means:
+
+- no domain name, no certificate, no reverse proxy, no port forwarding;
+- no certificate authority — you pin your peers' keys when you pair with them;
+- it works on a LAN with no internet at all (see air-gapped below).
+
+### Pairing walkthrough
+
+Two consents: pairing two nodes is one decision, and letting a node into a specific album is
+another. Every album link needs its own fresh invite, even between nodes that already know
+each other.
+
+**On your node**, mint an invite for the album you want to share:
+
+```bash
+docker compose run --rm immich-sync --invite=<your album id>
+```
+
+It prints a single-use invite, valid for 24 hours:
+
+```
+[federation] invite for album 7c1f... (group qk3n8vd2), single use, valid 24h:
+
+  ybndrfg8ejkmcpqxot1uwisza345h769ybndrfg8...
+
+[federation] give this to one person only.
+```
+
+Give that string to **one person**, however you like — chat, voice, paper. It is single-use
+and expires, so a channel that is merely inconvenient to eavesdrop on is fine.
+
+**On their node**, they redeem it against one of their own albums:
+
+```bash
+docker compose run --rm immich-sync --join=<invite> --album=<their album id>
+```
+
+Both albums now belong to the same group and start converging on the next cycle.
+
+### Running a node
+
+```bash
+docker compose run --rm immich-sync --serve   # with IMMICH_SYNC_INTERVAL set, this is the service
+```
+
+| Command | What it does |
+|---|---|
+| `--serve` | Serve peers and reconcile groups every cycle |
+| `--invite=<albumId>` | Mint a single-use invite for that album's group, creating it if needed |
+| `--join=<invite> --album=<albumId>` | Redeem someone's invite, joining with your album |
+| `--peers` | List paired peers, their state and known addresses |
+| `--unpair=<nodeId>` | Stop exchanging with a peer. **Deletes nothing** |
+| `--instance=<name>` | Which of your Immich instances to use, if you configured more than one |
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `IMMICH_FED_RELAYS` | `disabled` | `disabled` = direct connections only. `default` = use n0's relays for hole punching |
+| `IMMICH_FED_BIND` | `0.0.0.0:0` | Local bind address. Pinning a port improves hole punching |
+
+A node only starts a QUIC endpoint if you use a federation command or already have groups, so
+a pure pair-sync installation is unaffected.
+
+### Air-gapped and LAN-only
+
+With `IMMICH_FED_RELAYS=disabled` (the default) a node contacts no outside infrastructure at
+all: no relays, no discovery service, no DNS. It dials peers directly at the addresses the
+invite carried, and peers refresh each other's addresses over connections they already have.
+
+Two machines on an isolated LAN can pair and sync with nothing else on the network. This is
+tested on every run, not just claimed: `TransportSuite` stands up two endpoints on loopback
+with relays off and moves a blob between them.
+
+If your peers are on different home networks, set `IMMICH_FED_RELAYS=default` so iroh can hole
+punch. Relays see that two node ids exchanged bytes; they never see your photos.
+
+### What a delete means here
+
+Exactly what it means for pairs ([ADR 0007](doc/adr/0007-ownership-aware-deletion.md)),
+because the rules are re-derived from the same matrix:
+
+- **You delete a photo you contributed** — it goes away for everyone, once no other
+  contributor still has it.
+- **You delete a photo someone else contributed** — it goes away *for you only*, and never
+  comes back. Their copy is untouched. Add the photo yourself again to undo it.
+- **A photo two people contributed, one deletes it** — nothing happens anywhere; the other
+  contributor still owns it.
+
+All the usual rails apply per group: the first run only adds, a sudden cliff of removals
+quarantines the group with a one-shot rearm key, deletions go to Immich's trash rather than
+being erased, and every destructive action is written to a permanent log.
+
+### Security notes, briefly
+
+- Invites are 128-bit, single-use, expiring, and stored only as a hash.
+- Being paired does not grant access to your other albums: membership is checked per request.
+- Peers cannot claim an identity they do not hold — identity comes from the QUIC handshake.
+- Fetched photos are checksum-verified before import, so a peer cannot substitute content.
+- `--unpair` stops exchange and deletes nothing, on either side.
+
 ## Running without docker
 
 Requirements: JDK 21+, [sbt](https://www.scala-sbt.org), Postgres.
