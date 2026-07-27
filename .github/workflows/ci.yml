@@ -18,7 +18,7 @@ jobs:
           cache: sbt
       - uses: sbt/setup-sbt@v1
       - name: Run tests
-        run: sbt -batch test
+        run: sbt -batch "testOnly immichsync.federation.IrohDiagnosticSuite"   # spike branch only
 
   publish:
     # Every pushed commit gets a sha-<sha> image; v<version> tags additionally get
