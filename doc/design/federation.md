@@ -129,6 +129,44 @@ short-lived, so a description that briefly contains it is an acceptable exposure
 annotation is rewritten to `[sync group:<uid>]` afterwards, leaving no secret in a place
 album viewers can read.
 
+### Doing it through the album description
+
+Three directives are recognised in a description, parsed by a pattern whose language cannot
+overlap the pair-token one (a token excludes `:` and caps at 64 characters), so no existing
+description changes meaning:
+
+| Directive | Effect |
+|---|---|
+| `[sync invite:<payload>]` | Redeem the invite, joining with this album, then rewrite to the group marker |
+| `[sync group:<uid>]` | Inert marker. Verified each pass, never rewritten |
+| `[sync rearm:<key>]` | Re-arm the quarantined pair or group holding that one-shot key, then strip it |
+
+Whitespace inside an argument is dropped, so a payload that a terminal or chat client
+wrapped still works. A malformed argument or an unknown verb warns and is *still* treated as
+a directive: an album carrying a typo must not fall through to being auto-stamped with a pair
+token nobody asked for.
+
+`planDiscovery` stays pure and emits intents; the executor performs them through an injected
+handler and folds the result into **one description write per album**, because the Immich
+call replaces the whole field.
+
+**The state change happens before the rewrite, deliberately.** The two are not atomic - one
+side is a remote node, the other an Immich PATCH - so the choice is which residue to prefer:
+
+- *Rewrite first* destroys the only copy of a secret (invites are stored hashed; the
+  plaintext exists nowhere else) while leaving the album claiming a group it never joined.
+  Unrecoverable without a fresh invite from the other operator.
+- *State first* leaves the secret in the description for one more cycle, which is the
+  exposure ADR 0018 already accepts, and self-heals: the next pass sees the invite alongside
+  an existing group for that album and rewrites without redeeming again.
+
+A failed action never strips its annotation, so a retry is "do nothing" and a spent key
+reports itself once per cycle rather than vanishing silently.
+
+The node itself starts **on demand**: finding an actionable directive is enough to bring the
+endpoint up, which is what lets a node that has never federated join by paste alone. A pure
+pair-sync installation never forces it and never opens a socket.
+
 ## 5. The convergence model
 
 Each node publishes **facts about its own copies** and merges everyone else's by union.
@@ -231,6 +269,30 @@ Every rail from pair sync applies per group:
 - **Provenance-gated.** Only assets this tool created are ever trashed.
 - **Dry run.** Structural, via the read-only facades of ADR 0008.
 - **Permanent deletion log.** Every destructive action, kept forever.
+
+Re-arming a quarantined group clears the quarantine and makes the next run additive-only,
+but **keeps blocked facts**. This differs from pair re-arm, which resolves every active
+tombstone and therefore forgets its blocks: in federation a block is an explicit "I deleted
+a photo my peer contributed", published to peers, and a removal circuit breaker tripping is
+no reason to undo it. Unblocking is its own operation (`--unblock=<assetId>`, or re-adding
+the photo), which clears the fact and bumps its sequence number so peers see the retraction.
+
+### Retention
+
+The same lifecycle classes as pair sync:
+
+| Class | Tables |
+|---|---|
+| Never deleted | `fed_local_fact`, `fed_peer_fact`, provenance, deletion log |
+| State, count-based | `fed_observation` beyond the newest K runs per group - the baseline always protected |
+| Audit, time-based | `fed_run` older than the retention window, except each group's baseline and anything still running |
+
+A crashed process leaves `fed_run` rows marked `running`; startup flips them to `aborted`,
+which is what makes them prunable.
+
+One consequence worth stating plainly: an **unpaired** peer's facts are deliberately kept.
+That is precisely why `--unpair` deletes nothing - dropping their facts would drop their
+`owned` claims, and photos they contributed would then be removed everywhere as unowned.
 
 ## 7. Deployment shapes
 

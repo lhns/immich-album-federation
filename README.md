@@ -313,7 +313,7 @@ docker compose run --rm immich-sync --invite=<your album id>
 It prints a single-use invite, valid for 24 hours:
 
 ```
-[federation] invite for album 7c1f... (group qk3n8vd2), single use, valid 24h:
+[federation] invite for album 7c1f... (group qk3n7vd2), single use, valid 24h:
 
   ybndrfg8ejkmcpqxot1uwisza345h769ybndrfg8...
 
@@ -323,13 +323,24 @@ It prints a single-use invite, valid for 24 hours:
 Give that string to **one person**, however you like — chat, voice, paper. It is single-use
 and expires, so a channel that is merely inconvenient to eavesdrop on is fine.
 
-**On their node**, they redeem it against one of their own albums:
+**On their node**, they paste it into the description of the album they want to share — in
+Immich itself, no shell needed:
 
-```bash
-docker compose run --rm immich-sync --join=<invite> --album=<their album id>
+```
+Our holiday photos
+[sync invite:ybndrfg8ejkmcpqxot1uwisza345h769ybndrfg8...]
 ```
 
-Both albums now belong to the same group and start converging on the next cycle.
+On the next cycle their node joins the group and rewrites the description, so the secret does
+not linger where album viewers can read it:
+
+```
+Our holiday photos
+[sync group:qk3n7vd2]
+```
+
+Both albums now belong to the same group and start converging. If they would rather use a
+shell, `--join=<invite> --album=<album id>` does the same thing.
 
 ### Running a node
 
@@ -341,7 +352,9 @@ docker compose run --rm immich-sync --serve   # with IMMICH_SYNC_INTERVAL set, t
 |---|---|
 | `--serve` | Serve peers and reconcile groups every cycle |
 | `--invite=<albumId>` | Mint a single-use invite for that album's group, creating it if needed |
-| `--join=<invite> --album=<albumId>` | Redeem someone's invite, joining with your album |
+| `--join=<invite> --album=<albumId>` | Redeem someone's invite, joining with your album (or paste it into the album description instead) |
+| `--unblock=<assetId>` | Lift a block, so the photo is fetched from an owner again |
+| `--rearm=<pairName\|groupUid>` | Clear a quarantine after a circuit-breaker trip |
 | `--peers` | List paired peers, their state and known addresses |
 | `--unpair=<nodeId>` | Stop exchanging with a peer. **Deletes nothing** |
 | `--instance=<name>` | Which of your Immich instances to use, if you configured more than one |
@@ -350,6 +363,31 @@ docker compose run --rm immich-sync --serve   # with IMMICH_SYNC_INTERVAL set, t
 |---|---|---|
 | `IMMICH_FED_RELAYS` | `disabled` | `disabled` = direct connections only. `default` = use n0's relays for hole punching |
 | `IMMICH_FED_BIND` | `0.0.0.0:0` | Local bind address. Pinning a port improves hole punching |
+
+Both can live in the config file instead, next to the rest of the topology:
+
+```yaml
+node:
+  relays: disabled     # or: default
+  bindPort: 0
+```
+
+The environment variables override the file, for one-off runs.
+
+### Annotations that drive federation
+
+Alongside the `[sync <group>]` token used for pairs, three directives are recognised in an
+album description:
+
+| Directive | What it does |
+|---|---|
+| `[sync invite:<invite>]` | Join the group this invite names, then rewrite itself to the group marker |
+| `[sync group:<uid>]` | Marks the album as federating in that group. Left in place |
+| `[sync rearm:<key>]` | Clear a quarantine using the one-shot key from the log, then remove itself |
+
+A directive that cannot be understood is reported and otherwise ignored — importantly, it does
+not cause the album to be treated as unannotated. An action that fails leaves its annotation
+alone so you can retry or delete it.
 
 A node only starts a QUIC endpoint if you use a federation command or already have groups, so
 a pure pair-sync installation is unaffected.

@@ -46,6 +46,24 @@ existing deployments are unaffected.
   requires deliberate unpairing.
 - The operator has to move a string from one machine to another. That friction is the feature.
 
+## How the annotation path executes
+The description is the delivery channel, so discovery has to act on it, and discovery is
+otherwise oblivious to federation. The split that keeps both true:
+
+- `planDiscovery` stays pure and emits **intents** - the album, its description as scanned,
+  and the directive - exactly as it already emits memberships and links for the pair path.
+- `runAnnotationDiscovery` performs them through an **injected handler**, supplied as a thunk
+  so a node is only brought up when an album actually asks for one.
+- Previewing supplies a handler that holds no node, no store and no database, so a dry run
+  *cannot* redeem. That matters more here than usual: redeeming spends a single-use invite on
+  someone else's machine, which no preview may ever do.
+- **State change first, rewrite second.** Rewriting first would destroy the only copy of a
+  secret while leaving the album claiming a group it never joined; state-first leaves the
+  secret in place for one more cycle and self-heals, because the next pass sees the invite
+  alongside an existing group and rewrites without redeeming again.
+- A failed action never strips its annotation. Silently consuming a credential that was never
+  applied is far worse than a warning that repeats.
+
 ## The logging trade-off
 A service with no terminal has to put the invite somewhere, so it is logged **once**, with a
 one-time warning and a non-secret fingerprint for correlation. This is a real exposure: logs

@@ -28,6 +28,23 @@ Layered rails, all on by default:
 - Quarantined pairs stay excluded from later runs until re-armed, so a forgotten incident
   fails closed.
 
+## Re-arm and blocks: the two models differ on purpose
+Re-arming an album **pair** clears the quarantine and resolves every active tombstone, which
+also forgets that pair's blocks. Re-arming a federation **group** clears the quarantine and
+makes the next run additive-only, but leaves `blocked` facts untouched.
+
+The asymmetry is deliberate. A pair tombstone is one row doing two jobs - "this removal is
+pending" and "this image is blocked here" - so a re-arm that means "the recorded state is
+suspect, start again additively" has to clear them together. In federation those are separate:
+a block is an explicit statement that a user deleted a photo a peer contributed, and it is
+published to peers as a fact. A removal circuit breaker tripping says nothing about whether
+that deletion was intended, so undoing it would resurrect photos somebody deliberately
+removed - the exact surprise ADR 0007 exists to prevent.
+
+Unblocking therefore stays its own operation for groups: `--unblock=<assetId>`, or simply
+re-adding the photo, which clears the fact and bumps its sequence number so peers see the
+retraction.
+
 ## Rejected alternatives
 - **Trusting the merge logic alone.** Correct logic does not protect against wrong inputs.
 - **Pair-name-based rearm only.** Convenient but re-armable by accident and by stale
