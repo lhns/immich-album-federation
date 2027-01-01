@@ -22,6 +22,9 @@ lazy val root = (project in file("."))
       "org.scalameta" %% "munit" % "1.3.4" % Test,
       "com.h2database" % "h2" % "2.4.240" % Test,
     ),
+    // A small heap makes TransferSuite fail if an asset is ever buffered in memory again.
+    Test / fork := true,
+    Test / javaOptions ++= Seq("-Xmx256m", "-XX:+ExitOnOutOfMemoryError"),
     assembly / mainClass := Some("immichsync.main"),
     assembly / assemblyJarName := "app.jar",
     assembly / assemblyMergeStrategy := {

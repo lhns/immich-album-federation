@@ -4,8 +4,11 @@ package immichsync
 // blocking calls are cheap on Ox virtual threads.
 
 import sttp.client4.*
+import sttp.client4.httpclient.BodyProgressCallback
 import sttp.model.Uri
 
+import java.io.InputStream
+import java.nio.file.{Files, Path}
 import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
@@ -23,10 +26,15 @@ trait ImmichApi:
   def albumRemoveAssets(album: Album, assetIds: Seq[String]): AlbumRemoveResult
   def albumsContainingAsset(server: ImmichServer, assetId: String): Seq[String]
   def trashAssets(server: ImmichServer, assetIds: Seq[String]): Unit
-  def assetGet(server: ImmichServer, assetId: String): Array[Byte]
-  def assetUpload(server: ImmichServer, uploadRequest: AssetUploadRequest): UploadResult
+  // Copies an original from source to target; returns the upload result and the byte count.
+  def assetTransfer(source: ImmichServer, assetId: String, target: ImmichServer, upload: AssetUploadRequest): (UploadResult, Long)
 
-class LiveImmichApi(backend: SyncBackend) extends ImmichApi:
+// onProgress is called on every response and transferred chunk (the stall watchdog).
+class LiveImmichApi(
+    backend: SyncBackend,
+    spoolDir: Path = LiveImmichApi.DefaultSpoolDir,
+    onProgress: () => Unit = () => (),
+) extends ImmichApi:
   private val ApiTimeout = 60.seconds
   private val TransferTimeout = 10.minutes
 
@@ -39,6 +47,7 @@ class LiveImmichApi(backend: SyncBackend) extends ImmichApi:
 
   private def sendJson(request: Request[String], context: String): ujson.Value =
     val response = request.send(backend)
+    onProgress()
     require(response.code.isSuccess, s"$context: http error ${response.code} ${response.body.take(500)}")
     if (response.body.isEmpty) ujson.Null else ujson.read(response.body)
 
@@ -225,47 +234,91 @@ class LiveImmichApi(backend: SyncBackend) extends ImmichApi:
       require(response.code.isSuccess, s"trash assets: http error ${response.code}")
     }
 
-  override def assetGet(server: ImmichServer, assetId: String): Array[Byte] =
-    withRetry() {
-      val response = basicRequest
-        .header("x-api-key", server.apiKey)
-        .readTimeout(TransferTimeout)
-        .get(uri"${server.apiBaseUrl}/assets/$assetId/original")
-        .response(asByteArrayAlways)
-        .send(backend)
-      require(response.code.isSuccess, s"download asset: http error ${response.code}")
-      response.body
+  // Originals can be far larger than the heap, so they are spooled through a temp file and
+  // never held in memory (ADR 0014). Each step retries on its own; the file makes the
+  // upload replayable without a new download.
+  override def assetTransfer(source: ImmichServer, assetId: String, target: ImmichServer, upload: AssetUploadRequest): (UploadResult, Long) =
+    Files.createDirectories(spoolDir)
+    val file = Files.createTempFile(spoolDir, "asset-", ".part")
+    try {
+      val size = withRetry()(download(source, assetId, file))
+      (withRetry()(uploadFile(target, upload, file)), size)
+    } finally Files.deleteIfExists(file)
+
+  private def download(server: ImmichServer, assetId: String, file: Path): Long =
+    val response = basicRequest
+      .header("x-api-key", server.apiKey)
+      .readTimeout(TransferTimeout)
+      .get(uri"${server.apiBaseUrl}/assets/$assetId/original")
+      .response(asInputStream(in => copyToFile(in, file)))
+      .send(backend)
+    response.body match {
+      case Right(size) => size
+      case Left(error) => throw new RuntimeException(s"download asset: http error ${response.code} ${error.take(500)}")
     }
 
-  override def assetUpload(server: ImmichServer, uploadRequest: AssetUploadRequest): UploadResult =
-    // Idempotent thanks to checksum dedup: a retried upload of stored bytes returns
-    // the existing asset as a duplicate.
-    withRetry() {
-      val parts = Seq(
-        Some(multipart("assetData", uploadRequest.assetData).fileName(uploadRequest.filename)),
-        Some(multipart("filename", uploadRequest.filename)),
-        Some(multipart("fileCreatedAt", uploadRequest.fileCreatedAt)),
-        Some(multipart("fileModifiedAt", uploadRequest.fileModifiedAt)),
-        uploadRequest.duration.map(multipart("duration", _)),
-        uploadRequest.isFavorite.map(v => multipart("isFavorite", v.toString)),
-        uploadRequest.livePhotoVideoId.map(multipart("livePhotoVideoId", _)),
-        uploadRequest.visibility.map(multipart("visibility", _)),
-      ).flatten
-
-      var request = basicRequest
-        .header("x-api-key", server.apiKey)
-        .header("Accept", "application/json")
-        .readTimeout(TransferTimeout)
-        .post(uri"${server.apiBaseUrl}/assets")
-        .multipartBody(parts)
-        .response(asStringAlways)
-      uploadRequest.checksum.foreach(c => request = request.header("x-immich-checksum", c))
-
-      val response = request.send(backend)
-      require(response.code.isSuccess, s"upload asset: http error ${response.code} ${response.body.take(500)}")
-      val json = ujson.read(response.body)
-      json("status").str match {
-        case status @ ("created" | "duplicate" | "replaced") => UploadResult(json("id").str, status)
-        case _ => throw new RuntimeException(s"failed to upload: $json")
+  private def copyToFile(in: InputStream, file: Path): Long =
+    val out = Files.newOutputStream(file) // truncates what a failed attempt left
+    try {
+      val buffer = new Array[Byte](64 * 1024)
+      var total = 0L
+      var n = in.read(buffer)
+      while (n >= 0) {
+        out.write(buffer, 0, n)
+        total += n
+        onProgress()
+        n = in.read(buffer)
       }
+      total
+    } finally out.close()
+
+  private val uploadProgress = new BodyProgressCallback:
+    def onInit(contentLength: Option[Long]): Unit = onProgress()
+    def onNext(bytesCount: Long): Unit = onProgress()
+    def onComplete(): Unit = onProgress()
+    def onError(t: Throwable): Unit = ()
+
+  // Idempotent thanks to checksum dedup: a retried upload of stored bytes returns
+  // the existing asset as a duplicate.
+  private def uploadFile(server: ImmichServer, uploadRequest: AssetUploadRequest, file: Path): UploadResult =
+    // A file part re-opens the file per send, so a redirect re-sends the whole body.
+    val parts = Seq(
+      Some(multipartFile("assetData", file).fileName(uploadRequest.filename)),
+      Some(multipart("filename", uploadRequest.filename)),
+      Some(multipart("fileCreatedAt", uploadRequest.fileCreatedAt)),
+      Some(multipart("fileModifiedAt", uploadRequest.fileModifiedAt)),
+      uploadRequest.duration.map(multipart("duration", _)),
+      uploadRequest.isFavorite.map(v => multipart("isFavorite", v.toString)),
+      uploadRequest.livePhotoVideoId.map(multipart("livePhotoVideoId", _)),
+      uploadRequest.visibility.map(multipart("visibility", _)),
+    ).flatten
+
+    var request = basicRequest
+      .header("x-api-key", server.apiKey)
+      .header("Accept", "application/json")
+      .readTimeout(TransferTimeout)
+      .post(uri"${server.apiBaseUrl}/assets")
+      .multipartBody(parts)
+      .attribute(BodyProgressCallback.RequestAttribute, uploadProgress)
+      .response(asStringAlways)
+    uploadRequest.checksum.foreach(c => request = request.header("x-immich-checksum", c))
+
+    val response = request.send(backend)
+    require(response.code.isSuccess, s"upload asset: http error ${response.code} ${response.body.take(500)}")
+    val json = ujson.read(response.body)
+    json("status").str match {
+      case status @ ("created" | "duplicate" | "replaced") => UploadResult(json("id").str, status)
+      case _ => throw new RuntimeException(s"failed to upload: $json")
+    }
+
+object LiveImmichApi:
+  val DefaultSpoolDir: Path = Path.of(System.getProperty("java.io.tmpdir"), "immich-album-federation-spool")
+
+  // Leftovers of a process that died mid-transfer; returns how many were removed.
+  def purgeSpool(spoolDir: Path): Int =
+    if (!Files.isDirectory(spoolDir)) 0
+    else {
+      val stream = Files.list(spoolDir)
+      try stream.toArray.count(f => Files.deleteIfExists(f.asInstanceOf[Path]))
+      finally stream.close()
     }

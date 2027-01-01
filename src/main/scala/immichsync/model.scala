@@ -158,8 +158,8 @@ object MergePlan {
 
 // Immich v3 upload shape: deviceAssetId/deviceId were removed from the upload DTO.
 // The content checksum travels in the x-immich-checksum header for pre-storage dedup.
+// The asset bytes are not part of it: they are streamed (ImmichApi.assetTransfer).
 case class AssetUploadRequest(
-  assetData: Array[Byte],
   filename: String,
   checksum: Option[String],
   fileCreatedAt: String,
@@ -171,8 +171,7 @@ case class AssetUploadRequest(
 )
 
 object AssetUploadRequest {
-  def fromAssetResponseDto(assetResponseDto: AssetResponseDto, assetData: Array[Byte]): AssetUploadRequest = AssetUploadRequest(
-    assetData = assetData,
+  def fromAssetResponseDto(assetResponseDto: AssetResponseDto): AssetUploadRequest = AssetUploadRequest(
     filename = assetResponseDto.originalFileName,
     checksum = Some(assetResponseDto.checksum),
     fileCreatedAt = assetResponseDto.fileCreatedAt,
