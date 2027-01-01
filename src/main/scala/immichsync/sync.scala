@@ -53,17 +53,16 @@ def applyAdds(
     }
 
     def uploadOne(dto: AssetResponseDto, livePhotoVideoId: Option[String]): (UploadResult, Long) =
-      val bytes = api.assetGet(sourceServer, dto.id)
       val uploadRequest = AssetUploadRequest
-        .fromAssetResponseDto(dto, bytes)
+        .fromAssetResponseDto(dto)
         .copy(livePhotoVideoId = livePhotoVideoId)
-      val result = api.assetUpload(targetServer, uploadRequest)
+      val (result, size) = api.assetTransfer(sourceServer, dto.id, targetServer, uploadRequest)
       // Provenance is recorded immediately (not in the final transaction) so a crash
       // later in the run can never lose track of an asset this tool created.
       if (result.created) {
         repo.recordUploadedAsset(runId, pair.id, targetPeerId, result.id, dto.checksum)
       }
-      (result, bytes.length.toLong)
+      (result, size)
 
     val progress = new TransferProgress(s"[pair=${pair.name}] $direction:", nonExistingResults.size)
     val uploaded =

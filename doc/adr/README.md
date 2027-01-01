@@ -18,3 +18,4 @@ Each one states the context, the decision, its consequences, and what was reject
 | [0011](0011-single-config-file.md) | One config file carries the topology and the API keys |
 | [0012](0012-portable-sql.md) | Postgres in production, H2 in tests, so only portable SQL |
 | [0013](0013-single-writer.md) | One writer per database; pairs sharing an album are serialized |
+| [0014](0014-bounded-memory-fail-fast.md) | Transfers spool through disk; the process dies rather than hangs |

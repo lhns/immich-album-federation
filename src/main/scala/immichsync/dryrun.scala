@@ -21,9 +21,6 @@ class DryRunImmichApi(underlying: ImmichApi) extends ImmichApi:
   override def albumsContainingAsset(server: ImmichServer, assetId: String): Seq[String] =
     underlying.albumsContainingAsset(server, assetId)
 
-  // Originals are not downloaded in a preview: uploads are no-ops anyway.
-  override def assetGet(server: ImmichServer, assetId: String): Array[Byte] = Array.emptyByteArray
-
   override def updateAlbumDescription(album: Album, description: String): Unit =
     would(s"update description of album ${album.id}")
 
@@ -42,10 +39,11 @@ class DryRunImmichApi(underlying: ImmichApi) extends ImmichApi:
   override def trashAssets(server: ImmichServer, assetIds: Seq[String]): Unit =
     would(s"trash ${assetIds.size} orphaned asset(s)")
 
-  override def assetUpload(server: ImmichServer, uploadRequest: AssetUploadRequest): UploadResult =
-    would(s"upload '${uploadRequest.filename}'")
+  // Originals are not downloaded in a preview.
+  override def assetTransfer(source: ImmichServer, assetId: String, target: ImmichServer, upload: AssetUploadRequest): (UploadResult, Long) =
+    would(s"upload '${upload.filename}'")
     // Not "created": provenance is never recorded for a pretend upload.
-    UploadResult(id = s"dry-run-${uploadRequest.checksum.getOrElse(uploadRequest.filename)}", status = "dry-run")
+    (UploadResult(id = s"dry-run-${upload.checksum.getOrElse(upload.filename)}", status = "dry-run"), 0L)
 
 class DryRunSyncRepository(underlying: SyncRepository) extends SyncRepository:
   // Run bookkeeping and audit stay real (runs are marked dry_run and never become

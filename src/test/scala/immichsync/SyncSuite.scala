@@ -329,16 +329,14 @@ final class FakeImmichApi extends ImmichApi:
     trashCalls += ((server.baseUrl, assetIds))
   }
 
-  override def assetGet(server: ImmichServer, assetId: String): Array[Byte] = synchronized {
-    assetGetCalls += ((server.baseUrl, assetId))
-    bytesByAssetId.getOrElse(assetId, Array.emptyByteArray)
-  }
-
-  override def assetUpload(server: ImmichServer, uploadRequest: AssetUploadRequest): UploadResult = synchronized {
+  override def assetTransfer(source: ImmichServer, assetId: String, target: ImmichServer, upload: AssetUploadRequest): (UploadResult, Long) = synchronized {
+    assetGetCalls += ((source.baseUrl, assetId))
     uploadFailure.foreach(throw _)
-    uploadCalls += ((server.baseUrl, uploadRequest))
-    if (uploadResults.nonEmpty) uploadResults.dequeue()
-    else UploadResult(s"uploaded-${uploadCalls.size}", "created")
+    uploadCalls += ((target.baseUrl, upload))
+    val result =
+      if (uploadResults.nonEmpty) uploadResults.dequeue()
+      else UploadResult(s"uploaded-${uploadCalls.size}", "created")
+    (result, bytesByAssetId.get(assetId).fold(0L)(_.length.toLong))
   }
 
 class SyncSuite extends munit.FunSuite:
