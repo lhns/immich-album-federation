@@ -19,7 +19,10 @@ import computer.iroh.{
 }
 import org.slf4j.LoggerFactory
 
+import immichsync.Spool
+
 import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.{Files, Path}
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
 
@@ -37,6 +40,8 @@ class IrohTransport(
     identity: NodeIdentity,
     relayPolicy: RelayPolicy = RelayPolicy.Disabled,
     bindAddress: String = "0.0.0.0:0",
+    // Called per blob chunk moved (the stall watchdog).
+    onProgress: () => Unit = () => (),
 ) extends FederationTransport:
   private val log = LoggerFactory.getLogger(getClass)
   private val alpn = Protocol.Alpn.getBytes(UTF_8)
@@ -111,7 +116,7 @@ class IrohTransport(
           Protocol.ErrorCode.BadRequest,
           s"peer announced a ${header.length} byte blob, over the ${Protocol.MaxBlobBytes} limit",
         )
-      BlobPayload(header, readExactly(stream, header.length))
+      BlobPayload(header, receiveToFile(stream, header.length))
     } finally closeQuietly(connection)
 
   // -- Server side ---------------------------------------------------------------------
@@ -155,10 +160,13 @@ class IrohTransport(
   private def serveStream(handler: FederationHandler, remote: RemoteNode, stream: BiStream): Unit =
     try {
       val (op, body) = Frames.decode(exactReader(stream))
-      val (frame, trailing) = Dispatch(handler, remote, op, body)
-      suspendingUnit(stream.send().writeAll(frame, _))
-      if (trailing.nonEmpty) suspendingUnit(stream.send().writeAll(trailing, _))
-      suspendingUnit(stream.send().finish(_))
+      val (frame, blob) = Dispatch(handler, remote, op, body)
+      // The blob's file is ours from here; it goes even when the peer hangs up midway.
+      try {
+        suspendingUnit(stream.send().writeAll(frame, _))
+        blob.foreach(b => sendFile(stream, b.file))
+        suspendingUnit(stream.send().finish(_))
+      } finally blob.foreach(b => Files.deleteIfExists(b.file))
     } catch {
       case e: ProtocolException =>
         // A malformed frame still deserves an answer, so the caller learns why.
@@ -179,20 +187,46 @@ class IrohTransport(
   private def exactReader(stream: BiStream): Int => Array[Byte] =
     n => Suspend.blockingMangled[Array[Byte]](stream.recv(), "readExact-qim9Vi0", n)
 
-  private def readExactly(stream: BiStream, length: Long): Array[Byte] =
-    val out = new java.io.ByteArrayOutputStream(math.min(length, 1024 * 1024).toInt)
-    var remaining = length
-    while (remaining > 0) {
-      val chunk = Suspend.blockingMangled[Array[Byte]](
-        stream.recv(),
-        "readExact-qim9Vi0",
-        math.min(remaining, 4L * 1024 * 1024).toInt,
-      )
-      if (chunk.isEmpty) throw new ProtocolException(Protocol.ErrorCode.BadRequest, "blob ended early")
-      out.write(chunk)
-      remaining -= chunk.length
+  // Blobs move in bounded chunks between the stream and a spool file (ADR 0020).
+  private val BlobChunk = 1024 * 1024
+
+  private def sendFile(stream: BiStream, file: Path): Unit =
+    val in = Files.newInputStream(file)
+    try {
+      val buffer = new Array[Byte](BlobChunk)
+      var n = in.readNBytes(buffer, 0, buffer.length)
+      while (n > 0) {
+        suspendingUnit(stream.send().writeAll(if (n == buffer.length) buffer else buffer.take(n), _))
+        onProgress()
+        n = in.readNBytes(buffer, 0, buffer.length)
+      }
+    } finally in.close()
+
+  /** Reads exactly `length` bytes into a new spool file; the caller owns it. */
+  private def receiveToFile(stream: BiStream, length: Long): Path =
+    val file = Spool.newFile()
+    try {
+      val out = Files.newOutputStream(file)
+      try {
+        var remaining = length
+        while (remaining > 0) {
+          val chunk = Suspend.blockingMangled[Array[Byte]](
+            stream.recv(),
+            "readExact-qim9Vi0",
+            math.min(remaining, BlobChunk.toLong).toInt,
+          )
+          if (chunk.isEmpty) throw new ProtocolException(Protocol.ErrorCode.BadRequest, "blob ended early")
+          out.write(chunk)
+          remaining -= chunk.length
+          onProgress()
+        }
+      } finally out.close()
+      file
+    } catch {
+      case e: Throwable =>
+        Files.deleteIfExists(file)
+        throw e
     }
-    out.toByteArray
 
   private def closeQuietly(connection: Connection): Unit =
     try connection.close()

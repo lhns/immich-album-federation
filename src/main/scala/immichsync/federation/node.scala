@@ -3,6 +3,8 @@ package immichsync.federation
 import immichsync.*
 import org.slf4j.LoggerFactory
 
+import java.nio.file.Files
+
 // A federation node: this process's identity, the peers it serves, and the groups it syncs.
 //
 // Every incoming request is authorized twice. Being a paired peer gets you a connection;
@@ -64,11 +66,16 @@ class FederationNode(
         .filterNot(_.isTrashed)
         .find(_.checksum == request.checksum)
         .getOrElse(throw new ProtocolException(Protocol.ErrorCode.NotFound, "no such photo in that album"))
-      val bytes = api.assetGet(server, asset.id)
-      BlobPayload(
-        BlobResponse(asset.originalFileName, asset.fileCreatedAt, asset.fileModifiedAt, bytes.length.toLong),
-        bytes,
-      )
+      // Spooled, not buffered (ADR 0020); the transport owns the file from here on.
+      val file = Spool.newFile()
+      try {
+        val size = api.assetDownload(server, asset.id, file)
+        BlobPayload(BlobResponse(asset.originalFileName, asset.fileCreatedAt, asset.fileModifiedAt, size), file)
+      } catch {
+        case e: Throwable =>
+          Files.deleteIfExists(file)
+          throw e
+      }
 
   /** Both gates: a known, enabled peer, and a member of the group it is asking about. */
   private def authorize(remote: RemoteNode, groupUid: String): (FedGroup, FedPeer) =

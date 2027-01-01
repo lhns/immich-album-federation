@@ -452,6 +452,13 @@ at startup, so changes to `sync.yaml` (new peers, `enabled: false`, thresholds) 
 effect on the next restart. Environment variables are documented in
 `doc/sync.local.env.example`. Migrations run automatically (Flyway, bundled in the jar).
 
+Originals, including federation blobs on both the serving and the receiving side, are
+spooled through a temp file (`java.io.tmpdir`), never held in memory, so free disk must
+cover the concurrent transfers' largest assets. The process exits on an `OutOfMemoryError`
+(the image passes `-XX:+ExitOnOutOfMemoryError`) and when nothing has progressed for
+`IMMICH_SYNC_STALL_TIMEOUT` (default `30m`), so run it under a restart policy
+([ADR 0020](doc/adr/0020-bounded-memory-fail-fast.md)).
+
 ## State, audit, and retention
 
 | table | purpose | lifecycle |

@@ -118,12 +118,23 @@ final class StatefulImmich extends ImmichApi:
     assetIds.foreach(id => library.get(id).foreach(asset => library(id) = asset.copy(isTrashed = true)))
   }
 
-  override def assetGet(server: ImmichServer, assetId: String): Array[Byte] =
-    synchronized(bytes.getOrElse(assetId, throw new NoSuchElementException(assetId)))
+  /** Test switches for the serving side of a blob transfer. */
+  @volatile var failDownloads = false
+  @volatile var corruptDownloads = false
 
-  override def assetUpload(server: ImmichServer, uploadRequest: AssetUploadRequest): UploadResult =
+  override def assetDownload(server: ImmichServer, assetId: String, to: java.nio.file.Path): Long =
     synchronized {
-      val checksum = uploadRequest.checksum.getOrElse(checksumOf(uploadRequest.assetData))
+      if (failDownloads) throw new RuntimeException("download failed")
+      val data = bytes.getOrElse(assetId, throw new NoSuchElementException(assetId))
+      // Same length, different content: what a misbehaving peer could send.
+      java.nio.file.Files.write(to, if (corruptDownloads) data.map(b => (b ^ 0x5a).toByte) else data)
+      data.length.toLong
+    }
+
+  override def assetUpload(server: ImmichServer, uploadRequest: AssetUploadRequest, from: java.nio.file.Path): UploadResult =
+    synchronized {
+      val data = java.nio.file.Files.readAllBytes(from) // small test data, not an asset
+      val checksum = uploadRequest.checksum.getOrElse(checksumOf(data))
       library.values.find(_.checksum == checksum) match {
         case Some(existing) => UploadResult(existing.id, "duplicate") // Immich dedups by checksum
         case None =>
@@ -136,7 +147,7 @@ final class StatefulImmich extends ImmichApi:
             originalFileName = uploadRequest.filename,
             ownerId = "user-sync",
           )
-          bytes(id) = uploadRequest.assetData
+          bytes(id) = data
           UploadResult(id, "created")
       }
     }
@@ -253,6 +264,51 @@ class FederationEndToEndSuite extends munit.FunSuite:
         sql"SELECT COUNT(*) FROM uploaded_asset WHERE peer_id = ${bob.instance.id}".query[Long].run().head
       }
       assertEquals(provenance, 1L)
+    }
+  }
+
+  private def spoolContents(): Set[String] =
+    if (!java.nio.file.Files.isDirectory(Spool.DefaultDir)) Set.empty
+    else {
+      val stream = java.nio.file.Files.list(Spool.DefaultDir)
+      try stream.toArray.map(_.toString).toSet finally stream.close()
+    }
+
+  test("a fetched photo leaves no spool file on either side") {
+    withPairedNodes { (alice, bob) =>
+      val before = spoolContents()
+      alice.immich.addNative(alice.albumId, "beach.jpg", "beach-bytes")
+      alice.cycle(); bob.cycle()
+      assertEquals(bob.immich.albumContents(bob.albumId).size, 1)
+      assertEquals(spoolContents(), before)
+    }
+  }
+
+  test("a blob whose bytes do not match its checksum is rejected and its file deleted") {
+    withPairedNodes { (alice, bob) =>
+      val before = spoolContents()
+      alice.immich.addNative(alice.albumId, "beach.jpg", "beach-bytes")
+      alice.immich.corruptDownloads = true
+      alice.cycle(); bob.cycle()
+
+      assertEquals(bob.immich.albumContents(bob.albumId), Seq.empty)
+      val provenance = connect(bob.db.xa) {
+        sql"SELECT COUNT(*) FROM uploaded_asset WHERE peer_id = ${bob.instance.id}".query[Long].run().head
+      }
+      assertEquals(provenance, 0L)
+      assertEquals(spoolContents(), before)
+    }
+  }
+
+  test("a serving node whose download fails leaves no spool file") {
+    withPairedNodes { (alice, bob) =>
+      val before = spoolContents()
+      alice.immich.addNative(alice.albumId, "beach.jpg", "beach-bytes")
+      alice.immich.failDownloads = true
+      alice.cycle(); bob.cycle()
+
+      assertEquals(bob.immich.albumContents(bob.albumId), Seq.empty)
+      assertEquals(spoolContents(), before)
     }
   }
 

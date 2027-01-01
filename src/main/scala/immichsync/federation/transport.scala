@@ -13,14 +13,18 @@ package immichsync.federation
 
 import org.slf4j.LoggerFactory
 
+import java.nio.file.{Files, Path}
+
 /** Where to reach a peer: the key that authenticates it, plus address hints. */
 case class PeerTarget(nodeId: String, publicKey: String, addresses: Seq[String])
 
 /** The authenticated far side of a connection. */
 case class RemoteNode(nodeId: String)
 
-/** A blob and its metadata. Bytes are buffered whole, as the Immich client already does. */
-case class BlobPayload(header: BlobResponse, bytes: Array[Byte])
+/** A blob and its metadata. The content lives in `file`, exactly `header.length` bytes, never in
+  * memory (ADR 0020). Whoever receives a payload owns the file and must delete it.
+  */
+case class BlobPayload(header: BlobResponse, file: Path)
 
 /** Serves incoming requests. Every method receives the authenticated caller. */
 trait FederationHandler:
@@ -46,33 +50,40 @@ trait FederationTransport extends AutoCloseable:
 object Dispatch:
   private val log = LoggerFactory.getLogger(getClass)
 
-  /** @return the response frame, plus trailing raw bytes (empty for everything but blobs) */
-  def apply(handler: FederationHandler, remote: RemoteNode, op: String, body: ujson.Value): (Array[Byte], Array[Byte]) =
+  /** @return the response frame, plus the blob that follows it (blobs only). The caller owns
+    *         the blob's file.
+    */
+  def apply(
+      handler: FederationHandler,
+      remote: RemoteNode,
+      op: String,
+      body: ujson.Value,
+  ): (Array[Byte], Option[BlobPayload]) =
     try
       op match {
         case Protocol.Op.Hello =>
           val response = handler.hello(remote, Frames.parse[HelloRequest](op, body))
-          (Frames.encodeRequest(Protocol.Op.Hello, response), Array.emptyByteArray)
+          (Frames.encodeRequest(Protocol.Op.Hello, response), None)
         case Protocol.Op.Pair =>
           val response = handler.pair(remote, Frames.parse[PairRequest](op, body))
-          (Frames.encodeRequest(Protocol.Op.Pair, response), Array.emptyByteArray)
+          (Frames.encodeRequest(Protocol.Op.Pair, response), None)
         case Protocol.Op.Facts =>
           val response = handler.facts(remote, Frames.parse[FactsRequest](op, body))
-          (Frames.encodeRequest(Protocol.Op.Facts, response), Array.emptyByteArray)
+          (Frames.encodeRequest(Protocol.Op.Facts, response), None)
         case Protocol.Op.Blob =>
           val payload = handler.blob(remote, Frames.parse[BlobRequest](op, body))
-          (Frames.encodeRequest(Protocol.Op.Blob, payload.header), payload.bytes)
+          (Frames.encodeRequest(Protocol.Op.Blob, payload.header), Some(payload))
         case other =>
-          (Frames.encodeError(Protocol.ErrorCode.BadRequest, s"unknown op '$other'"), Array.emptyByteArray)
+          (Frames.encodeError(Protocol.ErrorCode.BadRequest, s"unknown op '$other'"), None)
       }
     catch
       case e: ProtocolException =>
-        (Frames.encodeError(e.code, Option(e.getMessage).getOrElse(e.code)), Array.emptyByteArray)
+        (Frames.encodeError(e.code, Option(e.getMessage).getOrElse(e.code)), None)
       case e: Exception =>
         // Details stay in our log; the peer learns only that we failed, since error text
         // is a fine place to leak album names and paths.
         log.warn(s"federation request '$op' from ${remote.nodeId.take(10)} failed", e)
-        (Frames.encodeError(Protocol.ErrorCode.Internal, "request failed"), Array.emptyByteArray)
+        (Frames.encodeError(Protocol.ErrorCode.Internal, "request failed"), None)
 
 /** In-process transport for tests: nodes register by node id and call each other directly,
   * but every call still goes through real frame encoding and the shared dispatcher, so the
@@ -92,10 +103,10 @@ class InMemoryTransport(val nodeId: String, val network: InMemoryNetwork, addres
     handler = None
     network.deregister(nodeId)
 
-  private[federation] def receive(from: String, op: String, body: ujson.Value): (Array[Byte], Array[Byte]) =
+  private[federation] def receive(from: String, op: String, body: ujson.Value): (Array[Byte], Option[BlobPayload]) =
     handler match {
       case Some(active) => Dispatch(active, RemoteNode(from), op, body)
-      case None => (Frames.encodeError(Protocol.ErrorCode.Internal, s"$nodeId is not serving"), Array.emptyByteArray)
+      case None => (Frames.encodeError(Protocol.ErrorCode.Internal, s"$nodeId is not serving"), None)
     }
 
   private def call[T: upickle.default.ReadWriter](target: PeerTarget, op: String, request: ujson.Value): T =
@@ -112,8 +123,16 @@ class InMemoryTransport(val nodeId: String, val network: InMemoryNetwork, addres
     call[FactsResponse](target, Protocol.Op.Facts, upickle.default.writeJs(request))
 
   override def blob(target: PeerTarget, request: BlobRequest): BlobPayload =
-    val (frame, bytes) = network.deliver(nodeId, target.nodeId, Protocol.Op.Blob, upickle.default.writeJs(request))
-    BlobPayload(Frames.decodeResponse[BlobResponse](Protocol.Op.Blob, readerFor(frame)), bytes)
+    val (frame, blob) = network.deliver(nodeId, target.nodeId, Protocol.Op.Blob, upickle.default.writeJs(request))
+    try {
+      val header = Frames.decodeResponse[BlobResponse](Protocol.Op.Blob, readerFor(frame))
+      // Ownership of the file passes from the serving side to the caller.
+      BlobPayload(header, blob.getOrElse(throw new ProtocolException(Protocol.ErrorCode.Internal, "no blob")).file)
+    } catch {
+      case e: Throwable =>
+        blob.foreach(b => Files.deleteIfExists(b.file))
+        throw e
+    }
 
   private def readerFor(bytes: Array[Byte]): Int => Array[Byte] =
     var offset = 0
@@ -139,7 +158,7 @@ class InMemoryNetwork:
       to: String,
       op: String,
       body: ujson.Value,
-  ): (Array[Byte], Array[Byte]) =
+  ): (Array[Byte], Option[BlobPayload]) =
     val target = synchronized {
       if (unreachable.contains(to)) throw new ProtocolException(Protocol.ErrorCode.Internal, s"$to is unreachable")
       nodes.getOrElse(to, throw new ProtocolException(Protocol.ErrorCode.Internal, s"no route to $to"))

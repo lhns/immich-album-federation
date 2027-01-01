@@ -337,9 +337,9 @@ same group as long as they can reach each other by some address.
 - **No signatures at the message layer.** The QUIC handshake already authenticates both
   ends of every connection; adding a second scheme would mean a second thing to get wrong.
 - **No ActivityPub, Matrix or plain CRUD.** See ADR 0015 for why each was rejected.
-- **No streaming import.** Blobs are buffered whole, as the existing Immich client already
-  does for uploads. A very large video is a large allocation; this is a pre-existing
-  characteristic, and the place to fix it is both paths at once.
+- **No streaming import.** Blobs are not streamed end to end from one Immich to the other;
+  they are spooled through a temp file on each side, which bounds memory by chunk size
+  (ADR 0020). A blob's size is known only once the serving node has downloaded it.
 
 ## 10. Map of the code
 

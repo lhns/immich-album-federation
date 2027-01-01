@@ -28,6 +28,8 @@ lazy val root = (project in file("."))
     // Fork tests: they load the iroh native library and open UDP sockets, and a wedged
     // native cannot be unloaded or interrupted from inside the JVM that hosts it.
     Test / fork := true,
+    // A small heap makes the transfer tests fail if an asset is ever buffered in memory again.
+    Test / javaOptions ++= Seq("-Xmx256m", "-XX:+ExitOnOutOfMemoryError"),
     assembly / mainClass := Some("immichsync.main"),
     assembly / assemblyJarName := "app.jar",
     assembly / assemblyMergeStrategy := {

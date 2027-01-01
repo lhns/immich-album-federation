@@ -23,4 +23,6 @@ COPY --from=build /build/target/scala-3.7.3/app.jar /app/app.jar
 # an optional mounted config file, e.g.:
 #   docker run --env-file sync.env -e DRY_RUN=true -v ./sync.yaml:/app/sync.yaml \
 #     ghcr.io/lhns/immich-album-federation --config=/app/sync.yaml
-ENTRYPOINT ["java", "-jar", "/app/app.jar"]
+# On the command line, not in JAVA_TOOL_OPTIONS, so a deployment setting that variable
+# cannot drop them. An explicit -Xmx overrides the percentage; ADR 0020.
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-XX:+ExitOnOutOfMemoryError", "-jar", "/app/app.jar"]
