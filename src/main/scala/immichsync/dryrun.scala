@@ -22,7 +22,7 @@ class DryRunImmichApi(underlying: ImmichApi) extends ImmichApi:
     underlying.albumsContainingAsset(server, assetId)
 
   // Originals are not downloaded in a preview: uploads are no-ops anyway.
-  override def assetGet(server: ImmichServer, assetId: String): Array[Byte] = Array.emptyByteArray
+  override def assetDownload(server: ImmichServer, assetId: String, to: java.nio.file.Path): Long = 0L
 
   override def updateAlbumDescription(album: Album, description: String): Unit =
     would(s"update description of album ${album.id}")
@@ -42,7 +42,7 @@ class DryRunImmichApi(underlying: ImmichApi) extends ImmichApi:
   override def trashAssets(server: ImmichServer, assetIds: Seq[String]): Unit =
     would(s"trash ${assetIds.size} orphaned asset(s)")
 
-  override def assetUpload(server: ImmichServer, uploadRequest: AssetUploadRequest): UploadResult =
+  override def assetUpload(server: ImmichServer, uploadRequest: AssetUploadRequest, from: java.nio.file.Path): UploadResult =
     would(s"upload '${uploadRequest.filename}'")
     // Not "created": provenance is never recorded for a pretend upload.
     UploadResult(id = s"dry-run-${uploadRequest.checksum.getOrElse(uploadRequest.filename)}", status = "dry-run")

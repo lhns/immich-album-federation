@@ -139,8 +139,26 @@ def checkPeerVersions(
     )
   }
 
+// A fatal error in a background thread (e.g. an OOM in an HTTP client worker) would leave
+// the process alive but stuck; exit instead so a supervisor restarts it (ADR 0020). The
+// halt sits in finally because printing can itself fail when memory is exhausted.
+def haltOnFatalErrors(): Unit =
+  Thread.setDefaultUncaughtExceptionHandler { (thread, error) =>
+    error match {
+      case _: VirtualMachineError | _: LinkageError =>
+        try {
+          System.err.print("[fatal] uncaught error, exiting: ")
+          error.printStackTrace()
+        } finally Runtime.getRuntime.halt(1)
+      case _ =>
+        System.err.print(s"Exception in thread \"${thread.getName}\" ")
+        error.printStackTrace()
+    }
+  }
+
 @main
 def main(args: String*): Unit =
+  haltOnFatalErrors()
   val cli = parseArgs(args.toArray)
   val thresholds = loadThresholds()
   val retention = loadRetentionConfig()
@@ -153,8 +171,21 @@ def main(args: String*): Unit =
   val applyWrites = !(cli.dryRun || parseBoolEnv("DRY_RUN", defaultValue = false))
   val intervalSeconds = sys.env.get("IMMICH_SYNC_INTERVAL").flatMap(parseIntervalSeconds)
 
+  val stallTimeoutSeconds = parseIntervalSeconds(envOrDefault("IMMICH_SYNC_STALL_TIMEOUT", "30m")).getOrElse(0L)
+  val watchdog = Watchdog(
+    timeoutNanos = stallTimeoutSeconds * 1000000000L,
+    onStall = () => {
+      System.err.println(s"[watchdog] no progress for ${stallTimeoutSeconds}s, exiting")
+      Runtime.getRuntime.halt(1)
+    },
+  )
+  if (stallTimeoutSeconds > 0) watchdog.start()
+
+  val purged = Spool.purge(Spool.DefaultDir)
+  if (purged > 0) println(s"[startup] removed $purged leftover spool file(s) from an interrupted transfer")
+
   val backend = DefaultSyncBackend()
-  val api = LiveImmichApi(backend)
+  val api = LiveImmichApi(backend, onProgress = () => watchdog.progress())
   val db = createDbRuntimeFromEnv()
   try {
     runMigrations(db)
@@ -275,7 +306,7 @@ def main(args: String*): Unit =
           sys.env.get("IMMICH_FED_BIND").filter(_.nonEmpty)
             .orElse(nodeConfig.flatMap(_.bindPort).map(port => s"0.0.0.0:$port"))
             .getOrElse("0.0.0.0:0")
-        val transport = new IrohTransport(identity, relayPolicy, bindAddress)
+        val transport = new IrohTransport(identity, relayPolicy, bindAddress, () => watchdog.progress())
         val allPeers = connect(db.xa)(loadAllPeers()).map(peer => peer.id -> peer).toMap
         def instanceFor(id: Long): SyncPeer =
           allPeers.getOrElse(id, throw new RuntimeException(s"No Immich instance with id $id in the config"))
@@ -545,7 +576,13 @@ def main(args: String*): Unit =
                 System.err.println(s"[cycle] failed: ${Option(e.getMessage).getOrElse(e.toString)}")
             }
             println(s"[cycle] next run in ${seconds}s")
-            Thread.sleep(seconds * 1000)
+            // Waiting is progress: the sleep may exceed the stall timeout.
+            val wakeAt = System.nanoTime() + seconds * 1000000000L
+            while (System.nanoTime() < wakeAt) {
+              watchdog.progress()
+              Thread.sleep(math.min(10000L, math.max(1L, (wakeAt - System.nanoTime()) / 1000000)))
+            }
+            watchdog.progress()
           }
       }
     }

@@ -329,12 +329,14 @@ final class FakeImmichApi extends ImmichApi:
     trashCalls += ((server.baseUrl, assetIds))
   }
 
-  override def assetGet(server: ImmichServer, assetId: String): Array[Byte] = synchronized {
+  override def assetDownload(server: ImmichServer, assetId: String, to: java.nio.file.Path): Long = synchronized {
     assetGetCalls += ((server.baseUrl, assetId))
-    bytesByAssetId.getOrElse(assetId, Array.emptyByteArray)
+    val data = bytesByAssetId.getOrElse(assetId, Array.emptyByteArray)
+    java.nio.file.Files.write(to, data)
+    data.length.toLong
   }
 
-  override def assetUpload(server: ImmichServer, uploadRequest: AssetUploadRequest): UploadResult = synchronized {
+  override def assetUpload(server: ImmichServer, uploadRequest: AssetUploadRequest, from: java.nio.file.Path): UploadResult = synchronized {
     uploadFailure.foreach(throw _)
     uploadCalls += ((server.baseUrl, uploadRequest))
     if (uploadResults.nonEmpty) uploadResults.dequeue()

@@ -4,6 +4,8 @@ import com.augustnagro.magnum.*
 import immichsync.*
 import org.slf4j.LoggerFactory
 
+import java.nio.file.{Files, Path}
+
 import scala.util.control.NonFatal
 
 // One federation cycle for one group.
@@ -278,6 +280,7 @@ class GroupSync(
           try {
             val target = PeerTarget(peer.nodeId, peer.publicKey, store.addressesOf(peer.id))
             val payload = transport.blob(target, BlobRequest(group.uid, checksum))
+            // importBlob deletes the payload's file on every path.
             Some(importBlob(album, server, instance, checksum, payload, journal, runId))
           } catch {
             case NonFatal(e) =>
@@ -305,29 +308,41 @@ class GroupSync(
       journal: WriteJournal,
       runId: Long,
   ): String =
-    val digest = java.security.MessageDigest.getInstance("SHA-1").digest(payload.bytes)
-    val actual = java.util.Base64.getEncoder.encodeToString(digest)
-    if (actual != checksum)
-      throw new ProtocolException(
-        Protocol.ErrorCode.BadRequest,
-        s"peer sent bytes with checksum $actual, expected $checksum",
-      )
-
-    val result = api.assetUpload(
-      server,
-      AssetUploadRequest(
-        assetData = payload.bytes,
-        filename = payload.header.filename,
-        checksum = Some(checksum),
-        fileCreatedAt = payload.header.fileCreatedAt,
-        fileModifiedAt = payload.header.fileModifiedAt,
-      ),
-    )
+    val result =
+      try {
+        val actual = sha1Base64(payload.file)
+        if (actual != checksum)
+          throw new ProtocolException(
+            Protocol.ErrorCode.BadRequest,
+            s"peer sent bytes with checksum $actual, expected $checksum",
+          )
+        api.assetUpload(
+          server,
+          AssetUploadRequest(
+            filename = payload.header.filename,
+            checksum = Some(checksum),
+            fileCreatedAt = payload.header.fileCreatedAt,
+            fileModifiedAt = payload.header.fileModifiedAt,
+          ),
+          payload.file,
+        )
+      } finally Files.deleteIfExists(payload.file)
     // Provenance first, then album membership: an asset this tool created must never be
     // trash-eligible without a record saying we made it.
     if (result.created) journal.recordUpload(runId, instance.id, result.id, checksum)
     api.albumAddAssets(album, Seq(result.id))
     result.id
+
+  // Streamed: blobs do not fit in memory (ADR 0020).
+  private def sha1Base64(file: Path): String =
+    val digest = java.security.MessageDigest.getInstance("SHA-1")
+    val in = Files.newInputStream(file)
+    try {
+      val buffer = new Array[Byte](64 * 1024)
+      var n = in.read(buffer)
+      while (n >= 0) { digest.update(buffer, 0, n); n = in.read(buffer) }
+    } finally in.close()
+    java.util.Base64.getEncoder.encodeToString(digest.digest())
 
   /** The same mass-removal guard pair sync uses: a sudden cliff is far more likely to be a
     * bug, an outage or a mistake than an intention.

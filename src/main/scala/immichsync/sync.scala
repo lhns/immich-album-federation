@@ -98,17 +98,20 @@ def applyAdds(
     }
 
     def uploadOne(dto: AssetResponseDto, livePhotoVideoId: Option[String]): (UploadResult, Long) =
-      val bytes = api.assetGet(sourceServer, dto.id)
       val uploadRequest = AssetUploadRequest
-        .fromAssetResponseDto(dto, bytes)
+        .fromAssetResponseDto(dto)
         .copy(livePhotoVideoId = livePhotoVideoId)
-      val result = api.assetUpload(targetServer, uploadRequest)
+      // Download and upload retry separately; the file makes the upload replayable.
+      val (result, size) = Spool.withFile() { file =>
+        val size = api.assetDownload(sourceServer, dto.id, file)
+        (api.assetUpload(targetServer, uploadRequest, file), size)
+      }
       // Provenance is recorded immediately (not in the final transaction) so a crash
       // later in the run can never lose track of an asset this tool created.
       if (result.created) {
         journal.recordUpload(runId, targetPeerId, result.id, dto.checksum)
       }
-      (result, bytes.length.toLong)
+      (result, size)
 
     val progress = new TransferProgress(s"[${journal.label}] $direction:", nonExistingResults.size)
     val uploaded =

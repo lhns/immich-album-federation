@@ -90,3 +90,24 @@ class EndpointLocks:
     ordered.foreach(e => lockFor(e).acquire())
     try f
     finally ordered.reverse.foreach(e => lockFor(e).release())
+
+// Ends a process that is alive but stuck (ADR 0020): a dead HTTP client thread or a
+// stalled body read leaves a blocking call waiting forever. Callers report progress;
+// check() fires onStall once nothing has progressed for the timeout.
+class Watchdog(
+    timeoutNanos: Long,
+    onStall: () => Unit,
+    now: () => Long = () => System.nanoTime(),
+):
+  @volatile private var lastProgress = now()
+
+  def progress(): Unit = lastProgress = now()
+
+  def check(): Unit = if (now() - lastProgress > timeoutNanos) onStall()
+
+  // A daemon platform thread, so it runs even when the virtual-thread carriers are stuck.
+  def start(): Unit =
+    val pollMillis = math.max(1000L, math.min(60000L, timeoutNanos / 1000000 / 4))
+    Thread.ofPlatform().daemon().name("watchdog").start { () =>
+      while (true) { Thread.sleep(pollMillis); check() }
+    }

@@ -24,6 +24,7 @@ Each one states the context, the decision, its consequences, and what was reject
 | [0017](0017-iroh-as-the-only-transport.md) | iroh QUIC is the only transport; dial by key, no PKI, no ports |
 | [0018](0018-invite-pairing.md) | Pairing needs a one-time invite, and album access is a second consent |
 | [0019](0019-own-timeline-mode.md) | Synced photos may land in the user's own timeline |
+| [0020](0020-bounded-memory-fail-fast.md) | Transfers spool through disk; the process dies rather than hangs |
 
 ## Design documents
 
