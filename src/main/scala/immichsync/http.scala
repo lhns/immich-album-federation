@@ -4,9 +4,10 @@ package immichsync
 // blocking calls are cheap on Ox virtual threads.
 
 import sttp.client4.*
+import sttp.client4.httpclient.BodyProgressCallback
 import sttp.model.Uri
 
-import java.io.{FilterInputStream, InputStream}
+import java.io.InputStream
 import java.nio.file.{Files, Path}
 import scala.concurrent.duration.*
 import scala.util.control.NonFatal
@@ -271,47 +272,44 @@ class LiveImmichApi(
       total
     } finally out.close()
 
-  private def progressStream(in: InputStream): InputStream =
-    new FilterInputStream(in) {
-      override def read(buffer: Array[Byte], offset: Int, length: Int): Int =
-        val n = super.read(buffer, offset, length)
-        onProgress()
-        n
-    }
+  private val uploadProgress = new BodyProgressCallback:
+    def onInit(contentLength: Option[Long]): Unit = onProgress()
+    def onNext(bytesCount: Long): Unit = onProgress()
+    def onComplete(): Unit = onProgress()
+    def onError(t: Throwable): Unit = ()
 
   // Idempotent thanks to checksum dedup: a retried upload of stored bytes returns
   // the existing asset as a duplicate.
   private def uploadFile(server: ImmichServer, uploadRequest: AssetUploadRequest, file: Path): UploadResult =
-    val data = progressStream(Files.newInputStream(file))
-    try {
-      val parts = Seq(
-        Some(multipart("assetData", data).fileName(uploadRequest.filename)),
-        Some(multipart("filename", uploadRequest.filename)),
-        Some(multipart("fileCreatedAt", uploadRequest.fileCreatedAt)),
-        Some(multipart("fileModifiedAt", uploadRequest.fileModifiedAt)),
-        uploadRequest.duration.map(multipart("duration", _)),
-        uploadRequest.isFavorite.map(v => multipart("isFavorite", v.toString)),
-        uploadRequest.livePhotoVideoId.map(multipart("livePhotoVideoId", _)),
-        uploadRequest.visibility.map(multipart("visibility", _)),
-      ).flatten
+    // A file part re-opens the file per send, so a redirect re-sends the whole body.
+    val parts = Seq(
+      Some(multipartFile("assetData", file).fileName(uploadRequest.filename)),
+      Some(multipart("filename", uploadRequest.filename)),
+      Some(multipart("fileCreatedAt", uploadRequest.fileCreatedAt)),
+      Some(multipart("fileModifiedAt", uploadRequest.fileModifiedAt)),
+      uploadRequest.duration.map(multipart("duration", _)),
+      uploadRequest.isFavorite.map(v => multipart("isFavorite", v.toString)),
+      uploadRequest.livePhotoVideoId.map(multipart("livePhotoVideoId", _)),
+      uploadRequest.visibility.map(multipart("visibility", _)),
+    ).flatten
 
-      var request = basicRequest
-        .header("x-api-key", server.apiKey)
-        .header("Accept", "application/json")
-        .readTimeout(TransferTimeout)
-        .post(uri"${server.apiBaseUrl}/assets")
-        .multipartBody(parts)
-        .response(asStringAlways)
-      uploadRequest.checksum.foreach(c => request = request.header("x-immich-checksum", c))
+    var request = basicRequest
+      .header("x-api-key", server.apiKey)
+      .header("Accept", "application/json")
+      .readTimeout(TransferTimeout)
+      .post(uri"${server.apiBaseUrl}/assets")
+      .multipartBody(parts)
+      .attribute(BodyProgressCallback.RequestAttribute, uploadProgress)
+      .response(asStringAlways)
+    uploadRequest.checksum.foreach(c => request = request.header("x-immich-checksum", c))
 
-      val response = request.send(backend)
-      require(response.code.isSuccess, s"upload asset: http error ${response.code} ${response.body.take(500)}")
-      val json = ujson.read(response.body)
-      json("status").str match {
-        case status @ ("created" | "duplicate" | "replaced") => UploadResult(json("id").str, status)
-        case _ => throw new RuntimeException(s"failed to upload: $json")
-      }
-    } finally data.close()
+    val response = request.send(backend)
+    require(response.code.isSuccess, s"upload asset: http error ${response.code} ${response.body.take(500)}")
+    val json = ujson.read(response.body)
+    json("status").str match {
+      case status @ ("created" | "duplicate" | "replaced") => UploadResult(json("id").str, status)
+      case _ => throw new RuntimeException(s"failed to upload: $json")
+    }
 
 object LiveImmichApi:
   val DefaultSpoolDir: Path = Path.of(System.getProperty("java.io.tmpdir"), "immich-album-federation-spool")
